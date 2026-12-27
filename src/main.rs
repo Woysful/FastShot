@@ -1,0 +1,228 @@
+mod annotate;
+mod capture;
+mod clipboard;
+mod config;
+mod editor;
+mod notify;
+mod output;
+mod settings;
+mod template;
+
+use std::fs::{self, File};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use clap::{Parser, Subcommand};
+use eframe::egui;
+use image::RgbaImage;
+
+use crate::capture::{KWin, Options, Target, WindowInfo};
+use crate::config::Config;
+use crate::editor::Outcome;
+use crate::template::Vars;
+
+/// Must match the installed `.desktop` file name.
+pub const APP_ID: &str = "io.github.woysful.fastshot";
+
+#[derive(Parser)]
+#[command(version, about = "Быстрые скриншоты с разметкой для KDE Plasma")]
+struct Cli {
+    #[command(subcommand)]
+    mode: Option<Mode>,
+    /// Copy to the clipboard without opening the editor (not for `area`).
+    #[arg(long, global = true)]
+    copy: bool,
+    /// Save to a file without opening the editor (not for `area`).
+    #[arg(long, global = true)]
+    save: bool,
+    /// Delay before the capture, in seconds.
+    #[arg(long, global = true, default_value_t = 0)]
+    delay: u64,
+}
+
+#[derive(Subcommand, Clone, PartialEq)]
+enum Mode {
+    /// Select a region of the current monitor (default).
+    Area,
+    /// The current monitor.
+    Screen,
+    /// All monitors.
+    All,
+    /// The active window.
+    Window,
+    /// A window you click on.
+    Pick,
+    /// Annotate an existing image.
+    Edit { file: PathBuf },
+    /// Settings.
+    Config,
+    #[command(hide = true)]
+    ServeClipboard,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if let Err(e) = run(cli) {
+        notify::show("FastShot: ошибка", &format!("{e:#}"), None);
+        eprintln!("fastshot: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let mode = cli.mode.unwrap_or(Mode::Area);
+    match mode {
+        Mode::ServeClipboard => return clipboard::serve(),
+        Mode::Config => return settings::run(Config::load().unwrap_or_default()),
+        _ => {}
+    }
+    // A second hotkey press must not stack another overlay on the first one.
+    let Some(lock) = lock()? else { return Ok(()) };
+
+    let config = Config::load().unwrap_or_else(|e| {
+        notify::show("FastShot: настройки по умолчанию", &format!("{e:#}"), None);
+        Config::default()
+    });
+    std::thread::sleep(Duration::from_secs(cli.delay));
+
+    let (image, window, label, select_all) = match &mode {
+        Mode::Edit { file } => {
+            let image = image::open(file)
+                .with_context(|| format!("не открыть {}", file.display()))?
+                .to_rgba8();
+            let title = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            (
+                image,
+                WindowInfo {
+                    title,
+                    app: "fastshot".into(),
+                },
+                "edit",
+                true,
+            )
+        }
+        _ => capture_screen(&mode, &config)?,
+    };
+
+    let direct = (cli.copy || cli.save) && mode != Mode::Area;
+    let outcomes = if direct {
+        let mut list = Vec::new();
+        if cli.save {
+            list.push(Outcome::Save(image.clone()));
+        }
+        if cli.copy {
+            list.push(Outcome::Copy(image));
+        }
+        list
+    } else {
+        edit(image, select_all)?.into_iter().collect()
+    };
+
+    // Saving may take a moment; the next capture must not have to wait for it.
+    drop(lock);
+    for outcome in outcomes {
+        finish(outcome, &config, &window, label)?;
+    }
+    Ok(())
+}
+
+fn capture_screen(mode: &Mode, config: &Config) -> Result<(RgbaImage, WindowInfo, &'static str, bool)> {
+    let (target, label) = match mode {
+        Mode::Screen => (Target::Screen, "screen"),
+        Mode::All => (Target::Workspace, "all"),
+        Mode::Window => (Target::ActiveWindow, "window"),
+        Mode::Pick => (Target::PickWindow, "window"),
+        _ => (Target::Screen, "area"),
+    };
+    let kwin = KWin::connect()?;
+    let options = Options {
+        cursor: config.include_cursor,
+        decorations: config.window_decorations,
+        shadow: config.window_shadow,
+    };
+    // The frame comes first: everything else can wait.
+    let shot = kwin.capture(target, options)?;
+    let template = &config.filename_template;
+    let window = if let Some(id) = &shot.window_id {
+        kwin.window_info(id)
+    } else if template.contains("<title>") || template.contains("<app>") {
+        kwin.active_window_info()
+    } else {
+        WindowInfo::default()
+    };
+    Ok((shot.image, window, label, *mode != Mode::Area))
+}
+
+fn edit(image: RgbaImage, select_all: bool) -> Result<Option<Outcome>> {
+    let outcome = Arc::new(Mutex::new(None));
+    let result = outcome.clone();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id(APP_ID)
+            .with_title("FastShot")
+            .with_decorations(false)
+            .with_fullscreen(true),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "FastShot",
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx.set_theme(egui::Theme::Dark);
+            Ok(Box::new(editor::Editor::new(image, select_all, result)))
+        }),
+    )
+    .map_err(|e| anyhow!("не открыть окно: {e}"))?;
+    Ok(outcome.lock().unwrap_or_else(|e| e.into_inner()).take())
+}
+
+fn finish(outcome: Outcome, config: &Config, window: &WindowInfo, mode: &'static str) -> Result<()> {
+    match outcome {
+        Outcome::Copy(image) => {
+            clipboard::copy_png(&output::clipboard_png(&image)?)?;
+            if config.notify {
+                notify::show("Скопировано", &format!("{} × {}", image.width(), image.height()), None);
+            }
+        }
+        Outcome::Save(image) => {
+            let vars = Vars {
+                time: chrono::Local::now(),
+                title: window.title.clone(),
+                app: window.app.clone(),
+                mode,
+                width: image.width(),
+                height: image.height(),
+                counter: output::next_counter(),
+            };
+            let path = match output::save(&image, config, &vars) {
+                Ok(path) => path,
+                Err(e) => {
+                    // The editor is already closed: do not lose the annotated image.
+                    output::clipboard_png(&image)
+                        .and_then(|png| clipboard::copy_png(&png))
+                        .map_err(|_| anyhow!("не сохранено: {e:#}"))?;
+                    return Err(anyhow!("не сохранено, но скопировано в буфер обмена: {e:#}"));
+                }
+            };
+            println!("{}", path.display());
+            if config.notify {
+                notify::show("Сохранено", &path.display().to_string(), Some(&path));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `None` when another capture is already in progress.
+fn lock() -> Result<Option<File>> {
+    let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&dir)?;
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("fastshot.lock"))?;
+    Ok(file.try_lock().is_ok().then_some(file))
+}
