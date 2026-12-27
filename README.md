@@ -5,20 +5,26 @@
 Кадр снимается напрямую через KWin (`org.kde.KWin.ScreenShot2`) ещё до открытия окна, поэтому на снимке
 именно тот момент, когда вы нажали клавишу. Рисование происходит поверх замороженной картинки.
 
-## Установка
+## Сборка и установка
 
 ```sh
-sudo pacman -S --needed rust base-devel   # или свой rustup
+sudo pacman -S --needed base-devel rust   # если стоит rustup, пакет rust не нужен
 git clone https://github.com/Woysful/FastShot
 cd FastShot
-./install.sh
+./build.sh -i
 ```
 
-Программа ставится в `~/.local/bin/fastshot`, ярлык — в `~/.local/share/applications`.
-Запускать нужно именно установленный файл: KWin даёт право на захват только программе,
-указанной в `.desktop`-файле (`cargo run` получит отказ). Удаление: `./install.sh --uninstall`.
+Скрипт собирает обычный пакет Arch в `dist/` и с ключом `-i` ставит его через pacman.
+Без ключа пакет только собирается; установить позже: `sudo pacman -U dist/fastshot-*.pkg.tar.zst`.
+Обновление: `git pull && ./build.sh -i`. Удаление: `sudo pacman -R fastshot`.
 
-Если собираете в distrobox, после установки выполните `kbuildsycoca6` уже в основной системе.
+В distrobox с Arch соберите пакет без `-i`, а `pacman -U` выполните в основной системе.
+
+AppImage и Flatpak не подходят: KWin даёт право на захват только программе, чей путь совпадает
+с указанным в `.desktop`-файле, поэтому и `cargo run` получает отказ.
+
+Если устанавливали старым `install.sh`, удалите `~/.local/bin/fastshot` и
+`~/.local/share/applications/io.github.woysful.fastshot.desktop`.
 
 ### Горячая клавиша
 

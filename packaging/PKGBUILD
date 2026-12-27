@@ -1,0 +1,27 @@
+# Builds the package from this checkout; run ../build.sh rather than makepkg directly.
+pkgname=fastshot
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Fast screenshot and annotation tool for KDE Plasma (Wayland)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/Woysful/FastShot"
+license=('GPL-3.0-only')
+depends=('kwin' 'wayland' 'libxkbcommon' 'libglvnd' 'fontconfig')
+makedepends=('cargo')
+# makepkg's C link-time optimisation breaks linking the bundled libwebp into Rust.
+options=('!lto' '!debug')
+
+build() {
+    cd "$startdir/.."
+    cargo build --release --locked --target-dir target
+}
+
+package() {
+    cd "$startdir/.."
+    install -Dm755 target/release/fastshot "$pkgdir/usr/bin/fastshot"
+    install -dm755 "$pkgdir/usr/share/applications"
+    # KWin grants screen capture only if Exec matches the real binary path.
+    sed 's|@BIN@|/usr/bin/fastshot|g' assets/fastshot.desktop \
+        > "$pkgdir/usr/share/applications/io.github.woysful.fastshot.desktop"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

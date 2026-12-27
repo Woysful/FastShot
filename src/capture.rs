@@ -147,8 +147,8 @@ fn explain(method: &str, err: zbus::Error) -> anyhow::Error {
     let text = err.to_string();
     if text.contains("NoAuthorized") {
         anyhow!(
-            "KWin не разрешил захват экрана. Установите FastShot через ./install.sh и запускайте \
-             установленный ~/.local/bin/fastshot (право выдаётся по .desktop-файлу)."
+            "KWin не разрешил захват экрана. Установите пакет (./build.sh -i) и запускайте \
+             установленный /usr/bin/fastshot (право выдаётся по .desktop-файлу)."
         )
     } else if text.contains("Cancelled") {
         anyhow!("захват отменён")
