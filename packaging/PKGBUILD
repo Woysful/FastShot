@@ -1,6 +1,6 @@
 # Builds the package from this checkout; run ../build.sh rather than makepkg directly.
 pkgname=fastshot
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Fast screenshot and annotation tool for KDE Plasma (Wayland)"
 arch=('x86_64' 'aarch64')
@@ -23,5 +23,8 @@ package() {
     # KWin grants screen capture only if Exec matches the real binary path.
     sed 's|@BIN@|/usr/bin/fastshot|g' assets/fastshot.desktop \
         > "$pkgdir/usr/share/applications/io.github.woysful.fastshot.desktop"
+    # Lists FastShot and its actions on the KDE Shortcuts page.
+    install -Dm644 "$pkgdir/usr/share/applications/io.github.woysful.fastshot.desktop" \
+        "$pkgdir/usr/share/kglobalaccel/io.github.woysful.fastshot.desktop"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

@@ -2,9 +2,7 @@
 Type=Application
 Name=FastShot
 GenericName=Screenshot Tool
-GenericName[ru]=Снимок экрана
 Comment=Fast screenshots with annotations
-Comment[ru]=Быстрые скриншоты с разметкой
 Exec="@BIN@"
 Icon=camera-photo
 Terminal=false
@@ -15,25 +13,20 @@ Actions=screen;all;window;pick;config;
 
 [Desktop Action screen]
 Name=Capture current screen
-Name[ru]=Снять текущий экран
 Exec="@BIN@" screen
 
 [Desktop Action all]
 Name=Capture all screens
-Name[ru]=Снять все экраны
 Exec="@BIN@" all
 
 [Desktop Action window]
 Name=Capture active window
-Name[ru]=Снять активное окно
 Exec="@BIN@" window
 
 [Desktop Action pick]
 Name=Pick a window
-Name[ru]=Выбрать окно
 Exec="@BIN@" pick
 
 [Desktop Action config]
 Name=Settings
-Name[ru]=Настройки
 Exec="@BIN@" config

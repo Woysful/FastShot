@@ -3,7 +3,7 @@
 //! intermediate PNG encoding happens.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{PipeReader, Read};
 use std::os::fd::OwnedFd;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -50,8 +50,9 @@ impl KWin {
         Ok(Self(Connection::session().context("no D-Bus session bus")?))
     }
 
-    pub fn capture(&self, target: Target, opts: Options) -> Result<Shot> {
-        let (mut reader, writer) = std::io::pipe()?;
+    /// Asks KWin for a frame. The pixels still have to be read from the pipe.
+    fn request(&self, target: Target, opts: Options) -> Result<(HashMap<String, OwnedValue>, PipeReader)> {
+        let (reader, writer) = std::io::pipe()?;
         let writer: OwnedFd = writer.into();
 
         let mut vardict: HashMap<&str, Value> = HashMap::new();
@@ -88,7 +89,11 @@ impl KWin {
         // Close our copy of the write end so a failing compositor produces EOF.
         drop(writer);
 
-        let meta: HashMap<String, OwnedValue> = reply.body().deserialize()?;
+        Ok((reply.body().deserialize()?, reader))
+    }
+
+    pub fn capture(&self, target: Target, opts: Options) -> Result<Shot> {
+        let (meta, mut reader) = self.request(target, opts)?;
         let num = |key: &str| -> Result<u32> {
             meta.get(key)
                 .and_then(|v| u32::try_from(v).ok())
@@ -98,13 +103,9 @@ impl KWin {
         let mut raw = vec![0u8; stride as usize * height as usize];
         reader.read_exact(&mut raw).context("KWin closed the pipe early")?;
 
-        let window_id = meta
-            .get("windowId")
-            .and_then(|v| <&str>::try_from(v).ok())
-            .map(str::to_owned);
         Ok(Shot {
             image: convert(&raw, width, height, stride as usize, format)?,
-            window_id,
+            window_id: window_id(&meta),
         })
     }
 
@@ -134,24 +135,32 @@ impl KWin {
 
     /// Info about the focused window; must be called before our own window opens.
     pub fn active_window_info(&self) -> WindowInfo {
-        match self.capture(Target::ActiveWindow, Options::default()) {
-            Ok(Shot {
-                window_id: Some(id), ..
-            }) => self.window_info(&id),
-            _ => WindowInfo::default(),
-        }
+        let Ok((meta, mut reader)) = self.request(Target::ActiveWindow, Options::default()) else {
+            return WindowInfo::default();
+        };
+        // Only the id matters: drain the pixels without making the editor wait.
+        std::thread::spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
+        window_id(&meta).map_or_else(WindowInfo::default, |id| self.window_info(&id))
     }
+}
+
+fn window_id(meta: &HashMap<String, OwnedValue>) -> Option<String> {
+    meta.get("windowId")
+        .and_then(|v| <&str>::try_from(v).ok())
+        .map(str::to_owned)
 }
 
 fn explain(method: &str, err: zbus::Error) -> anyhow::Error {
     let text = err.to_string();
     if text.contains("NoAuthorized") {
         anyhow!(
-            "KWin не разрешил захват экрана. Установите пакет (./build.sh -i) и запускайте \
-             установленный /usr/bin/fastshot (право выдаётся по .desktop-файлу)."
+            "KWin refused the screen capture. Install the package (./build.sh -i) and run /usr/bin/fastshot: \
+             the permission comes from its .desktop file."
         )
     } else if text.contains("Cancelled") {
-        anyhow!("захват отменён")
+        anyhow!("capture cancelled")
+    } else if text.contains("InvalidWindow") {
+        anyhow!("there is no window to capture")
     } else {
         anyhow!("KWin {method}: {text}")
     }

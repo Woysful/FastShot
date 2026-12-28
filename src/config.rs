@@ -42,7 +42,7 @@ impl Format {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct Config {
     pub save_dir: String,
@@ -83,13 +83,13 @@ impl Config {
     pub fn load() -> Result<Self> {
         let path = Self::path()?;
         match fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("ошибка в {}", path.display())),
+            Ok(text) => toml::from_str(&text).with_context(|| format!("invalid {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let config = Self::default();
                 config.save()?;
                 Ok(config)
             }
-            Err(e) => Err(e).with_context(|| format!("не читается {}", path.display())),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
         }
     }
 

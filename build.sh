@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
 if ! command -v makepkg >/dev/null; then
-    echo "Нужен makepkg: собирайте на Arch-подобной системе (или в Arch-контейнере distrobox)." >&2
+    echo "makepkg is required: build on an Arch-based system (or in an Arch distrobox container)." >&2
     exit 1
 fi
 
@@ -15,7 +15,7 @@ fi
 old_bin="$HOME/.local/bin/fastshot"
 old_desktop="${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.woysful.fastshot.desktop"
 if [[ -e "$old_bin" || -e "$old_desktop" ]]; then
-    echo "Внимание: удалите старую установку, иначе будет запускаться она:" >&2
+    echo "Warning: remove the old installation, otherwise it takes priority over the package:" >&2
     echo "  rm -f '$old_bin' '$old_desktop'" >&2
 fi
 
@@ -25,4 +25,4 @@ export SOURCE_DATE_EPOCH
 
 cd packaging
 PKGDEST="$(dirname "$PWD")/dist" makepkg --force --syncdeps "$@"
-echo "Пакет лежит в dist/"
+echo "The package is in dist/"

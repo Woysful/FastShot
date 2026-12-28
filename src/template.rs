@@ -9,12 +9,6 @@ use chrono::{DateTime, Datelike, Local, Timelike};
 /// Longest single path component in bytes; leaves room for suffix and extension.
 const MAX_COMPONENT: usize = 200;
 
-pub const HELP: &str = "<yyyy> <yy> <MM> <dd> <HH> <mm> <ss> <ms> <unix> — дата и время
-<title> <app> — заголовок окна и приложение
-<mode> <w> <h> — режим захвата и размер
-<#> или <####> — счётчик (число # задаёт ширину)
-/ — поддиректория";
-
 pub struct Vars {
     pub time: DateTime<Local>,
     pub title: String,
@@ -149,8 +143,8 @@ mod tests {
     }
 
     #[test]
-    fn long_cyrillic_title_is_cut_on_char_boundary() {
-        let out = vars(&"ы".repeat(300)).render("<title>");
+    fn long_non_ascii_title_is_cut_on_char_boundary() {
+        let out = vars(&"é".repeat(300)).render("<title>");
         assert_eq!(out.as_os_str().len(), MAX_COMPONENT);
     }
 }

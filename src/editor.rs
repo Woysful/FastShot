@@ -1,6 +1,7 @@
 //! Fullscreen editor: select a region of the frozen frame and draw on it.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use ab_glyph::FontVec;
 use eframe::egui::{
@@ -10,11 +11,8 @@ use eframe::egui::{
 use image::{RgbaImage, imageops};
 
 use crate::annotate::{self, Annotation, Patch, Pt, Shape};
+use crate::theme::{ACCENT, BORDER, INK, PANEL};
 
-const ACCENT: Color32 = Color32::from_rgb(255, 178, 36);
-const PANEL: Color32 = Color32::from_rgb(29, 31, 37);
-const BORDER: Color32 = Color32::from_rgb(56, 59, 68);
-const INK: Color32 = Color32::from_rgb(232, 234, 237);
 const SWATCHES: [Color32; 6] = [
     Color32::from_rgb(255, 59, 71),
     Color32::from_rgb(255, 214, 10),
@@ -27,6 +25,7 @@ const SWATCHES: [Color32; 6] = [
 pub enum Outcome {
     Copy(RgbaImage),
     Save(RgbaImage),
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,16 +43,16 @@ enum Tool {
 }
 
 const TOOLS: [(Tool, Key, &str); 10] = [
-    (Tool::Select, Key::V, "Выделение (V)"),
-    (Tool::Pen, Key::P, "Карандаш (P)"),
-    (Tool::Line, Key::L, "Линия (L)"),
-    (Tool::Arrow, Key::A, "Стрелка (A)"),
-    (Tool::Rect, Key::R, "Прямоугольник (R)"),
-    (Tool::Ellipse, Key::E, "Эллипс (E)"),
-    (Tool::Marker, Key::M, "Маркер (M)"),
-    (Tool::Text, Key::T, "Текст (T)"),
-    (Tool::Pixelate, Key::X, "Пикселизация (X)"),
-    (Tool::Blur, Key::B, "Размытие по Гауссу (B)"),
+    (Tool::Select, Key::V, "Select (V)"),
+    (Tool::Pen, Key::P, "Pencil (P)"),
+    (Tool::Line, Key::L, "Line (L)"),
+    (Tool::Arrow, Key::A, "Arrow (A)"),
+    (Tool::Rect, Key::R, "Rectangle (R)"),
+    (Tool::Ellipse, Key::E, "Ellipse (E)"),
+    (Tool::Marker, Key::M, "Highlighter (M)"),
+    (Tool::Text, Key::T, "Text (T)"),
+    (Tool::Pixelate, Key::X, "Pixelate (X)"),
+    (Tool::Blur, Key::B, "Gaussian blur (B)"),
 ];
 
 #[derive(Clone, Copy)]
@@ -62,6 +61,7 @@ enum Action {
     Save,
     Undo,
     Redo,
+    Settings,
     Close,
 }
 
@@ -109,6 +109,10 @@ pub struct Editor {
     toolbar_size: Vec2,
     font: FontVec,
     outcome: Arc<Mutex<Option<Outcome>>>,
+    /// Settings was clicked once while there is a drawing to lose.
+    confirm_discard: bool,
+    /// Frames drawn so far, when startup timing was requested.
+    timing: Option<(Instant, u32)>,
 }
 
 fn p(pt: Pt) -> Pos2 {
@@ -122,7 +126,12 @@ fn upload(ctx: &egui::Context, image: &RgbaImage) -> TextureHandle {
 }
 
 impl Editor {
-    pub fn new(image: RgbaImage, select_all: bool, outcome: Arc<Mutex<Option<Outcome>>>) -> Self {
+    pub fn new(
+        image: RgbaImage,
+        select_all: bool,
+        outcome: Arc<Mutex<Option<Outcome>>>,
+        timing: Option<Instant>,
+    ) -> Self {
         let full = Rect::from_min_size(Pos2::ZERO, vec2(image.width() as f32, image.height() as f32));
         Self {
             composite: image.clone(),
@@ -141,6 +150,8 @@ impl Editor {
             toolbar_size: Vec2::ZERO,
             font: annotate::load_font(),
             outcome,
+            confirm_discard: false,
+            timing: timing.map(|start| (start, 0)),
         }
     }
 
@@ -208,8 +219,19 @@ impl Editor {
         imageops::crop_imm(&self.composite, x, y, w, h).to_image()
     }
 
+    fn finish(&mut self, ctx: &egui::Context, outcome: Outcome) {
+        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        // The work happens after the window is gone, so closing feels instant.
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
     fn run(&mut self, ctx: &egui::Context, action: Action) {
+        let confirmed = std::mem::take(&mut self.confirm_discard);
         match action {
+            Action::Settings if confirmed || (self.items.is_empty() && self.draft.is_none()) => {
+                self.finish(ctx, Outcome::Settings);
+            }
+            Action::Settings => self.confirm_discard = true,
             Action::Undo => self.undo(),
             Action::Redo => self.redo(),
             Action::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -220,9 +242,7 @@ impl Editor {
                     Action::Copy => Outcome::Copy(image),
                     _ => Outcome::Save(image),
                 };
-                *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
-                // Encoding happens after the window is gone, so closing feels instant.
-                ctx.send_viewport_cmd(ViewportCommand::Close);
+                self.finish(ctx, outcome);
             }
         }
     }
@@ -572,9 +592,9 @@ impl Editor {
                 painter.vline(at.x, full.y_range(), line);
             }
             painter.text(
-                pos2(screen.center().x, screen.top() + 40.0),
+                pos2(screen.center().x, screen.top() + 84.0),
                 egui::Align2::CENTER_CENTER,
-                "Выделите область  ·  Ctrl+A весь экран  ·  Esc выход",
+                "Drag to select  ·  Ctrl+A whole screen  ·  Esc to quit",
                 egui::FontId::proportional(16.0),
                 Color32::WHITE,
             );
@@ -606,10 +626,14 @@ impl Editor {
     }
 
     /// Above the selection when it fits, else below it, else inside its top edge.
-    fn toolbar_position(&self, screen: Rect, area: Rect) -> Pos2 {
+    fn toolbar_position(&self, screen: Rect, area: Option<Rect>) -> Pos2 {
         let size = self.toolbar_size;
         let gap = 10.0;
-        let mut y = area.top() - size.y - gap;
+        let Some(area) = area else {
+            return pos2(screen.center().x - size.x / 2.0, screen.top() + gap);
+        };
+        // Leave room for the size label between the toolbar and the selection.
+        let mut y = area.top() - size.y - 36.0;
         if y < screen.top() + gap {
             y = area.bottom() + gap;
             if y + size.y > screen.bottom() - gap {
@@ -620,7 +644,7 @@ impl Editor {
         pos2((area.center().x - size.x / 2.0).clamp(screen.left() + gap, max_x), y)
     }
 
-    fn toolbar(&mut self, ctx: &egui::Context, screen: Rect, area: Rect) {
+    fn toolbar(&mut self, ctx: &egui::Context, screen: Rect, area: Option<Rect>) {
         // Hidden while dragging so that it never gets in the way.
         if matches!(
             self.drag,
@@ -672,29 +696,38 @@ impl Editor {
                 self.color = color;
             }
         }
-        ui.color_edit_button_srgba(&mut self.color).on_hover_text("Свой цвет");
+        ui.color_edit_button_srgba(&mut self.color)
+            .on_hover_text("Custom colour");
         ui.add_space(4.0);
         ui.spacing_mut().slider_width = 80.0;
         ui.add(egui::Slider::new(&mut self.size, 1.0..=24.0).show_value(false))
-            .on_hover_text("Толщина, размер текста, сила размытия");
+            .on_hover_text("Stroke width, text size, blur strength");
         if matches!(self.tool, Tool::Rect | Tool::Ellipse) {
-            ui.checkbox(&mut self.filled, "Заливка");
+            ui.checkbox(&mut self.filled, "Fill");
         }
         ui.separator();
-        if button(ui, Icon::Undo, false, "Отменить (Ctrl+Z)") {
+        if button(ui, Icon::Undo, false, "Undo (Ctrl+Z)") {
             action = Some(Action::Undo);
         }
-        if button(ui, Icon::Redo, false, "Повторить (Ctrl+Shift+Z)") {
+        if button(ui, Icon::Redo, false, "Redo (Ctrl+Shift+Z)") {
             action = Some(Action::Redo);
         }
         ui.separator();
-        if button(ui, Icon::Copy, false, "Копировать (Ctrl+C, Enter)") {
+        if button(ui, Icon::Copy, false, "Copy (Ctrl+C, Enter)") {
             action = Some(Action::Copy);
         }
-        if button(ui, Icon::Save, false, "Сохранить (Ctrl+S)") {
+        if button(ui, Icon::Save, false, "Save (Ctrl+S)") {
             action = Some(Action::Save);
         }
-        if button(ui, Icon::Close, false, "Закрыть (Esc)") {
+        let tooltip = if self.confirm_discard {
+            "Click again to discard the drawing and open settings"
+        } else {
+            "Settings"
+        };
+        if button(ui, Icon::Settings, self.confirm_discard, tooltip) {
+            action = Some(Action::Settings);
+        }
+        if button(ui, Icon::Close, false, "Close (Esc)") {
             action = Some(Action::Close);
         }
         action
@@ -715,9 +748,20 @@ impl eframe::App for Editor {
         self.keyboard(&ctx);
         self.pointer(ui, origin, scale);
         self.paint(ui, origin, scale);
-        if let Some(sel) = self.selection {
-            let area = Rect::from_min_size(origin + sel.min.to_vec2() * scale, sel.size() * scale);
-            self.toolbar(&ctx, screen, area);
+        let area = self
+            .selection
+            .map(|sel| Rect::from_min_size(origin + sel.min.to_vec2() * scale, sel.size() * scale));
+        self.toolbar(&ctx, screen, area);
+
+        // The second frame runs once the first one is on screen.
+        if let Some((start, frames)) = &mut self.timing {
+            *frames += 1;
+            if *frames == 2 {
+                eprintln!("fastshot: editor visible after {} ms", start.elapsed().as_millis());
+                self.timing = None;
+            } else {
+                ctx.request_repaint();
+            }
         }
     }
 }
@@ -729,6 +773,7 @@ enum Icon {
     Redo,
     Copy,
     Save,
+    Settings,
     Close,
 }
 
@@ -837,6 +882,16 @@ fn button(ui: &mut Ui, icon: Icon, active: bool, hint: &str) -> bool {
             path(&[(10.0, 3.0), (10.0, 13.0)]);
             path(&[(6.0, 9.0), (10.0, 13.0), (14.0, 9.0)]);
             path(&[(3.0, 14.0), (3.0, 17.0), (17.0, 17.0), (17.0, 14.0)]);
+        }
+        Icon::Settings => {
+            painter.circle_stroke(at(10.0, 10.0), 5.0, line);
+            painter.circle_stroke(at(10.0, 10.0), 1.8, line);
+            for i in 0..8 {
+                let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+                let dir = vec2(angle.cos(), angle.sin());
+                let center = at(10.0, 10.0);
+                painter.line_segment([center + dir * 5.0, center + dir * 8.0], Stroke::new(2.4, ink));
+            }
         }
         Icon::Close => {
             path(&[(5.0, 5.0), (15.0, 15.0)]);

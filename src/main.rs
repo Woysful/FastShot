@@ -7,11 +7,14 @@ mod notify;
 mod output;
 mod settings;
 mod template;
+mod theme;
 
 use std::fs::{self, File};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
@@ -27,7 +30,7 @@ use crate::template::Vars;
 pub const APP_ID: &str = "io.github.woysful.fastshot";
 
 #[derive(Parser)]
-#[command(version, about = "Быстрые скриншоты с разметкой для KDE Plasma")]
+#[command(version, about = "Fast screenshots with annotations for KDE Plasma")]
 struct Cli {
     #[command(subcommand)]
     mode: Option<Mode>,
@@ -65,7 +68,7 @@ enum Mode {
 fn main() {
     let cli = Cli::parse();
     if let Err(e) = run(cli) {
-        notify::show("FastShot: ошибка", &format!("{e:#}"), None);
+        notify::show("FastShot: error", &format!("{e:#}"), None);
         eprintln!("fastshot: {e:#}");
         std::process::exit(1);
     }
@@ -82,15 +85,17 @@ fn run(cli: Cli) -> Result<()> {
     let Some(lock) = lock()? else { return Ok(()) };
 
     let config = Config::load().unwrap_or_else(|e| {
-        notify::show("FastShot: настройки по умолчанию", &format!("{e:#}"), None);
+        notify::show("FastShot: using default settings", &format!("{e:#}"), None);
         Config::default()
     });
     std::thread::sleep(Duration::from_secs(cli.delay));
+    // FASTSHOT_TIMING=1 prints how long the capture and the editor took.
+    let timing = std::env::var_os("FASTSHOT_TIMING").map(|_| Instant::now());
 
     let (image, window, label, select_all) = match &mode {
         Mode::Edit { file } => {
             let image = image::open(file)
-                .with_context(|| format!("не открыть {}", file.display()))?
+                .with_context(|| format!("cannot open {}", file.display()))?
                 .to_rgba8();
             let title = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             (
@@ -105,6 +110,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         _ => capture_screen(&mode, &config)?,
     };
+    if let Some(start) = timing {
+        eprintln!("fastshot: frame captured after {} ms", start.elapsed().as_millis());
+    }
 
     let direct = (cli.copy || cli.save) && mode != Mode::Area;
     let outcomes = if direct {
@@ -117,7 +125,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         list
     } else {
-        edit(image, select_all)?.into_iter().collect()
+        edit(image, select_all, timing)?.into_iter().collect()
     };
 
     // Saving may take a moment; the next capture must not have to wait for it.
@@ -155,7 +163,7 @@ fn capture_screen(mode: &Mode, config: &Config) -> Result<(RgbaImage, WindowInfo
     Ok((shot.image, window, label, *mode != Mode::Area))
 }
 
-fn edit(image: RgbaImage, select_all: bool) -> Result<Option<Outcome>> {
+fn edit(image: RgbaImage, select_all: bool, timing: Option<Instant>) -> Result<Option<Outcome>> {
     let outcome = Arc::new(Mutex::new(None));
     let result = outcome.clone();
     let options = eframe::NativeOptions {
@@ -170,20 +178,30 @@ fn edit(image: RgbaImage, select_all: bool) -> Result<Option<Outcome>> {
         "FastShot",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_theme(egui::Theme::Dark);
-            Ok(Box::new(editor::Editor::new(image, select_all, result)))
+            theme::apply(&cc.egui_ctx);
+            Ok(Box::new(editor::Editor::new(image, select_all, result, timing)))
         }),
     )
-    .map_err(|e| anyhow!("не открыть окно: {e}"))?;
+    .map_err(|e| anyhow!("could not open the window: {e}"))?;
     Ok(outcome.lock().unwrap_or_else(|e| e.into_inner()).take())
 }
 
 fn finish(outcome: Outcome, config: &Config, window: &WindowInfo, mode: &'static str) -> Result<()> {
     match outcome {
+        Outcome::Settings => {
+            Command::new(std::env::current_exe()?)
+                .arg("config")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .context("could not open the settings window")?;
+        }
         Outcome::Copy(image) => {
             clipboard::copy_png(&output::clipboard_png(&image)?)?;
             if config.notify {
-                notify::show("Скопировано", &format!("{} × {}", image.width(), image.height()), None);
+                notify::show("Copied", &format!("{} × {}", image.width(), image.height()), None);
             }
         }
         Outcome::Save(image) => {
@@ -202,13 +220,13 @@ fn finish(outcome: Outcome, config: &Config, window: &WindowInfo, mode: &'static
                     // The editor is already closed: do not lose the annotated image.
                     output::clipboard_png(&image)
                         .and_then(|png| clipboard::copy_png(&png))
-                        .map_err(|_| anyhow!("не сохранено: {e:#}"))?;
-                    return Err(anyhow!("не сохранено, но скопировано в буфер обмена: {e:#}"));
+                        .map_err(|_| anyhow!("not saved: {e:#}"))?;
+                    return Err(anyhow!("not saved, but copied to the clipboard: {e:#}"));
                 }
             };
             println!("{}", path.display());
             if config.notify {
-                notify::show("Сохранено", &path.display().to_string(), Some(&path));
+                notify::show("Saved", &path.display().to_string(), Some(&path));
             }
         }
     }

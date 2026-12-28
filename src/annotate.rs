@@ -339,7 +339,7 @@ mod tests {
             Shape::Blur(a, b),
             Shape::Text {
                 pos: (150.0, 80.0),
-                text: "Привіт\nы є ї".into(),
+                text: "Hello\nÄé€".into(),
                 caret: true,
             },
         ] {

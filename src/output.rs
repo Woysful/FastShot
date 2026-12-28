@@ -92,7 +92,7 @@ fn store_counter(value: u64) -> Result<()> {
 fn create_unique(dir: &Path, rel: &Path, ext: &str) -> Result<(File, PathBuf)> {
     let target = dir.join(rel);
     let parent = target.parent().context("bad file name")?;
-    fs::create_dir_all(parent).with_context(|| format!("не создать {}", parent.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
     let mut name = target
         .file_name()
         .context("bad file name")?
@@ -112,10 +112,10 @@ fn create_unique(dir: &Path, rel: &Path, ext: &str) -> Result<(File, PathBuf)> {
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => return Ok((file, path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).with_context(|| format!("не записать {}", path.display())),
+            Err(e) => return Err(e).with_context(|| format!("cannot write {}", path.display())),
         }
     }
-    Err(anyhow!("слишком много файлов с именем {name}"))
+    Err(anyhow!("too many files named {name}"))
 }
 
 pub fn save(img: &RgbaImage, config: &Config, vars: &Vars) -> Result<PathBuf> {
@@ -124,10 +124,10 @@ pub fn save(img: &RgbaImage, config: &Config, vars: &Vars) -> Result<PathBuf> {
     let (mut file, path) = create_unique(&config.save_dir(), &rel, config.format.extension())?;
     if let Err(e) = file.write_all(&bytes) {
         let _ = fs::remove_file(&path);
-        return Err(e).context("ошибка записи");
+        return Err(e).context("write failed");
     }
     if let Err(e) = store_counter(vars.counter) {
-        eprintln!("fastshot: счётчик не сохранён: {e:#}");
+        eprintln!("fastshot: could not store the counter: {e:#}");
     }
     Ok(path)
 }

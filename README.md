@@ -1,89 +1,85 @@
 # FastShot
 
-Быстрые скриншоты с разметкой для KDE Plasma (Wayland).
+Fast screenshots with annotations for KDE Plasma (Wayland).
 
-Кадр снимается напрямую через KWin (`org.kde.KWin.ScreenShot2`) ещё до открытия окна, поэтому на снимке
-именно тот момент, когда вы нажали клавишу. Рисование происходит поверх замороженной картинки.
+The frame is taken directly from KWin (`org.kde.KWin.ScreenShot2`) before any window is opened, and all
+drawing happens on top of that frozen image.
 
-## Сборка и установка
+## Build and install
 
 ```sh
-sudo pacman -S --needed base-devel rust   # если стоит rustup, пакет rust не нужен
+sudo pacman -S --needed base-devel rust   # skip rust if you use rustup
 git clone https://github.com/Woysful/FastShot
 cd FastShot
 ./build.sh -i
 ```
 
-Скрипт собирает обычный пакет Arch в `dist/` и с ключом `-i` ставит его через pacman.
-Без ключа пакет только собирается; установить позже: `sudo pacman -U dist/fastshot-*.pkg.tar.zst`.
-Обновление: `git pull && ./build.sh -i`. Удаление: `sudo pacman -R fastshot`.
+The script builds a regular Arch package into `dist/`; `-i` also installs it with pacman.
+Without `-i`, install it later with `sudo pacman -U dist/fastshot-*.pkg.tar.zst`.
+Update with `git pull && ./build.sh -i`, remove with `sudo pacman -R fastshot`.
 
-В distrobox с Arch соберите пакет без `-i`, а `pacman -U` выполните в основной системе.
+In an Arch distrobox, build without `-i` and run `pacman -U` on the host.
 
-AppImage и Flatpak не подходят: KWin даёт право на захват только программе, чей путь совпадает
-с указанным в `.desktop`-файле, поэтому и `cargo run` получает отказ.
+AppImage and Flatpak are not offered: KWin only grants screen capture to a program whose path matches
+its `.desktop` file, which is also why `cargo run` is refused.
 
-Если устанавливали старым `install.sh`, удалите `~/.local/bin/fastshot` и
-`~/.local/share/applications/io.github.woysful.fastshot.desktop`.
+## Keyboard shortcuts
 
-### Горячая клавиша
+The package lists FastShot under *System Settings → Keyboard → Shortcuts* (log out and back in if it
+does not show up). Free the <kbd>Print</kbd> key in Spectacle first, then assign keys to the FastShot actions.
 
-Параметры системы → Клавиатура → Комбинации клавиш. Сначала уберите <kbd>Print</kbd> у Spectacle,
-затем добавьте FastShot и назначьте клавиши нужным действиям.
+## Modes
 
-## Режимы
-
-| Команда | Что снимает |
+| Command | Captures |
 |---|---|
-| `fastshot` | область на активном мониторе |
-| `fastshot screen` | активный монитор |
-| `fastshot all` | все мониторы |
-| `fastshot window` | активное окно |
-| `fastshot pick` | окно по клику |
-| `fastshot edit файл.png` | разметка готовой картинки |
-| `fastshot config` | настройки |
+| `fastshot` | a region of the active monitor |
+| `fastshot screen` | the active monitor |
+| `fastshot all` | all monitors |
+| `fastshot window` | the active window |
+| `fastshot pick` | a window you click |
+| `fastshot edit file.png` | annotates an existing image |
+| `fastshot config` | opens the settings (also the gear button in the editor) |
 
-Для `screen`, `all`, `window`, `pick` флаги `--save` и `--copy` делают снимок без редактора.
-`--delay N` — задержка в секундах.
+With `screen`, `all`, `window` and `pick`, the `--save` and `--copy` flags skip the editor.
+`--delay N` waits N seconds. Set `FASTSHOT_TIMING=1` to print how long capture and startup take.
 
-## В редакторе
+## Editor
 
-| Клавиша | Действие |
+| Key | Action |
 |---|---|
-| <kbd>Ctrl+C</kbd>, <kbd>Enter</kbd> | копировать и закрыть |
-| <kbd>Ctrl+S</kbd> | сохранить и закрыть |
-| <kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Shift+Z</kbd> | отменить / повторить |
-| <kbd>Ctrl+A</kbd> | выделить всё |
-| <kbd>Esc</kbd> | закрыть (при вводе текста — отменить текст) |
-| <kbd>V P L A R E M T X B</kbd> | выделение, карандаш, линия, стрелка, прямоугольник, эллипс, маркер, текст, пикселизация, размытие |
-| <kbd>Shift</kbd> при рисовании | квадрат, круг, линии с шагом 45° |
-| <kbd>Shift+Enter</kbd> в тексте | новая строка |
+| <kbd>Ctrl+C</kbd>, <kbd>Enter</kbd> | copy and close |
+| <kbd>Ctrl+S</kbd> | save and close |
+| <kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Shift+Z</kbd> | undo / redo |
+| <kbd>Ctrl+A</kbd> | select everything |
+| <kbd>Esc</kbd> | close (while typing: discard the text) |
+| <kbd>V P L A R E M T X B</kbd> | select, pencil, line, arrow, rectangle, ellipse, highlighter, text, pixelate, blur |
+| <kbd>Shift</kbd> while drawing | square, circle, 45° lines |
+| <kbd>Shift+Enter</kbd> in text | new line |
 
-Клавиши работают и в русской/украинской раскладке.
+Shortcuts follow the physical keys, so they also work with non-Latin layouts.
 
-> Пикселизацию и размытие иногда можно восстановить. Пароли и ключи надёжнее закрывать
-> прямоугольником с заливкой.
+> Pixelation and blur can sometimes be reversed. Cover passwords and keys with a filled rectangle.
 
-## Настройки
+## Settings
 
-`~/.config/fastshot/config.toml` (или `fastshot config`):
+`~/.config/fastshot/config.toml`, or `fastshot config`:
 
 ```toml
 save_dir = "~/Pictures/Screenshots"
 filename_template = "<yyyy>-<MM>/<title>--<yyyy>-<MM>-<dd>-(<HH>h-<mm>m)"
 format = "png"            # png, jpg, webp, avif, bmp, tiff, qoi
-quality = 90              # jpg, webp (100 = без потерь), avif
+quality = 90              # jpg, webp (100 = lossless), avif
 include_cursor = false
 window_decorations = true
 window_shadow = false
 notify = true
 ```
 
-Переменные шаблона: `<yyyy> <yy> <MM> <dd> <HH> <mm> <ss> <ms> <unix> <title> <app> <mode> <w> <h>`,
-счётчик `<#>` или `<####>`. Символ `/` создаёт поддиректорию. Существующие файлы не перезаписываются.
+Template tokens: `<yyyy> <yy> <MM> <dd> <HH> <mm> <ss> <ms> <unix> <title> <app> <mode> <w> <h>` and the
+counter `<#>` or `<####>`. `/` creates a sub-directory. Existing files are never overwritten.
 
-## Ограничения первой версии
+## Limitations
 
-- Выделение области работает в пределах одного монитора.
-- Нарисованные объекты нельзя подвинуть, только отменить.
-- Поддерживается только KWin.
+- A region cannot span two monitors.
+- Drawn objects cannot be moved, only undone.
+- Only KWin is supported.

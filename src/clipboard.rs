@@ -19,12 +19,12 @@ pub fn copy_png(png: &[u8]) -> Result<()> {
         .stdout(Stdio::piped())
         .process_group(0)
         .spawn()
-        .context("не запустить процесс буфера обмена")?;
+        .context("could not start the clipboard process")?;
     child.stdin.take().context("no stdin")?.write_all(png)?;
     let mut line = String::new();
     BufReader::new(child.stdout.take().context("no stdout")?).read_line(&mut line)?;
     if line.trim() != "ok" {
-        bail!("изображение не попало в буфер обмена");
+        bail!("the image did not reach the clipboard");
     }
     Ok(())
 }
