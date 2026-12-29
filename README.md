@@ -23,6 +23,17 @@ In an Arch distrobox, build without `-i` and run `pacman -U` on the host.
 AppImage and Flatpak are not offered: KWin only grants screen capture to a program whose path matches
 its `.desktop` file, which is also why `cargo run` is refused.
 
+## Debian and Fedora packages
+
+```sh
+./build-packages.sh        # or: ./build-packages.sh deb | rpm
+```
+
+The script needs only `podman`: it builds inside Debian and Fedora containers and leaves the packages in
+`dist/`. Install with `sudo apt install ./fastshot_*.deb` or `sudo dnf install ./fastshot-*.rpm`.
+A package built on a newer distribution may not install on an older one; pick the base with
+`DEB_IMAGE=docker.io/library/ubuntu:24.04`, for example. FastShot works on KDE Plasma only.
+
 ## Keyboard shortcuts
 
 The package lists FastShot under *System Settings → Keyboard → Shortcuts* (log out and back in if it
