@@ -8,11 +8,12 @@ use eframe::egui::epaint::RectShape;
 use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, Event, Id, ImeEvent, Key, LayerId, Modifiers, MouseWheelUnit, Order,
     PopupCloseBehavior, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
-    ViewportCommand, pos2, vec2,
+    ViewportCommand, ViewportId, pos2, vec2,
 };
 use image::{Pixel, Rgba, RgbaImage, imageops};
 
 use crate::annotate::{self, Annotation, Patch, Pt, Shape};
+use crate::outputs::Screen;
 use crate::theme::{self, BORDER, INK, PANEL};
 
 const SWATCHES: [Color32; 6] = [
@@ -165,7 +166,14 @@ pub struct Editor {
     color: Color32,
     size: f32,
     filled: bool,
-    drag: Option<Drag>,
+    /// The drag and the window it started in.
+    drag: Option<(usize, Drag)>,
+    /// Two or more entries when there is one window on each monitor.
+    screens: Vec<Screen>,
+    /// The window whose input is being handled.
+    view: usize,
+    /// Window under the pointer and the pointer's position in image pixels.
+    cursor: Option<(usize, Pos2)>,
     toolbar_size: Vec2,
     font: FontVec,
     session: Arc<Mutex<Session>>,
@@ -174,8 +182,8 @@ pub struct Editor {
     loupe_texture: Option<TextureHandle>,
     /// Clicked once; it would discard the drawing, so it needs a second click.
     pending: Option<Action>,
-    /// The primary button was already held on the picture in the previous frame.
-    was_down: bool,
+    /// Per window: the primary button was already held in the previous frame.
+    was_down: Vec<bool>,
     /// Frames drawn so far, when startup timing was requested.
     timing: Option<(Instant, u32)>,
 }
@@ -195,7 +203,7 @@ fn upload(ctx: &egui::Context, image: &RgbaImage) -> TextureHandle {
 }
 
 impl Editor {
-    pub fn new(image: RgbaImage, session: Arc<Mutex<Session>>, timing: Option<Instant>) -> Self {
+    pub fn new(image: RgbaImage, screens: Vec<Screen>, session: Arc<Mutex<Session>>, timing: Option<Instant>) -> Self {
         let (mode, loupe) = {
             let s = session.lock().unwrap_or_else(|e| e.into_inner());
             (s.mode, s.loupe.clamped())
@@ -215,6 +223,10 @@ impl Editor {
             size: 4.0,
             filled: false,
             drag: None,
+            was_down: vec![false; screens.len().max(1)],
+            screens,
+            view: 0,
+            cursor: None,
             toolbar_size: Vec2::ZERO,
             font: annotate::load_font(),
             session,
@@ -222,7 +234,6 @@ impl Editor {
             loupe,
             loupe_texture: None,
             pending: None,
-            was_down: false,
             timing: timing.map(|start| (start, 0)),
         }
     }
@@ -304,7 +315,7 @@ impl Editor {
     fn finish(&mut self, ctx: &egui::Context, outcome: Outcome) {
         self.report(Some(outcome));
         // The work happens after the window is gone, so closing feels instant.
-        ctx.send_viewport_cmd(ViewportCommand::Close);
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
     }
 
     /// True when it is safe to throw the drawing away for `action`.
@@ -320,19 +331,35 @@ impl Editor {
         !self.items.is_empty() || self.draft.is_some()
     }
 
+    fn spans_monitors(&self) -> bool {
+        self.screens.len() > 1
+    }
+
+    /// Whether `target` can be shown with the pixels we already have.
+    fn shares_frame(&self, target: CaptureMode) -> bool {
+        if self.spans_monitors() {
+            target.is_monitor() || target == CaptureMode::AllScreens
+        } else {
+            self.mode.is_monitor() && target.is_monitor()
+        }
+    }
+
     /// Whether choosing `target` now would only ask to be clicked again.
     fn needs_confirmation(&self, target: CaptureMode) -> bool {
-        let new_frame = !(self.mode.is_monitor() && target.is_monitor())
-            && (self.mode != target || target == CaptureMode::PickWindow);
+        let new_frame = !self.shares_frame(target) && (self.mode != target || target == CaptureMode::PickWindow);
         new_frame && self.has_drawing() && self.pending != Some(Action::Mode(target))
     }
 
     fn switch_mode(&mut self, ctx: &egui::Context, target: CaptureMode, confirmed: Option<Action>) {
-        // Region and screen share the frozen frame, so nothing is lost.
-        if self.mode.is_monitor() && target.is_monitor() {
+        // Modes that share the frozen frame switch without losing anything.
+        if self.shares_frame(target) {
             if self.mode != target {
                 self.mode = target;
-                self.selection = (target == CaptureMode::Screen).then(|| self.bounds());
+                self.selection = match target {
+                    CaptureMode::Screen => Some(self.screens.get(self.view).map_or(self.bounds(), |s| s.rect)),
+                    CaptureMode::AllScreens => Some(self.bounds()),
+                    _ => None,
+                };
                 self.report(None);
             }
         } else if (self.mode != target || target == CaptureMode::PickWindow)
@@ -357,7 +384,7 @@ impl Editor {
             }
             Action::Undo => self.undo(),
             Action::Redo => self.redo(),
-            Action::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Action::Close => ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close),
             Action::Copy | Action::Save => {
                 self.commit_draft(ctx);
                 let image = self.export();
@@ -522,8 +549,7 @@ impl Editor {
         ]
     }
 
-    /// Returns whether the pointer is over the picture rather than a toolbar.
-    fn pointer(&mut self, ui: &mut Ui, origin: Pos2, scale: f32) -> bool {
+    fn pointer(&mut self, ui: &mut Ui, origin: Pos2, scale: f32) {
         let ctx = ui.ctx().clone();
         let response = ui.allocate_rect(ui.max_rect(), Sense::click_and_drag());
         let ppp = ctx.pixels_per_point();
@@ -576,8 +602,8 @@ impl Editor {
         // egui may report the widget as held only one frame after the press, so watch
         // for the change. A quick click can also start and end within one frame.
         let down = response.is_pointer_button_down_on();
-        let started = (down && !self.was_down) || (pressed && response.clicked());
-        self.was_down = down;
+        let started = (down && !self.was_down[self.view]) || (pressed && response.clicked());
+        self.was_down[self.view] = down;
         // A click that closes a menu or colour picker must not draw anything.
         if started
             && !egui::Popup::is_any_open(&ctx)
@@ -588,7 +614,7 @@ impl Editor {
             let drawing = self.tool != Tool::Select && self.selection.is_some();
             if let Some((drag, _)) = hit(press) {
                 self.commit_draft(&ctx);
-                self.drag = Some(drag);
+                self.drag = Some((self.view, drag));
             } else if drawing {
                 self.commit_draft(&ctx);
                 if self.tool == Tool::Text {
@@ -599,42 +625,49 @@ impl Editor {
                     };
                     self.draft = Some(self.annotation(shape, ppp));
                 } else {
-                    self.drag = Some(Drag::Draw(at));
+                    self.drag = Some((self.view, Drag::Draw(at)));
                     if self.tool == Tool::Pen {
                         self.draft = Some(self.annotation(Shape::Pen(vec![at]), ppp));
                     }
                 }
             } else {
-                self.drag = Some(Drag::NewSelection(at));
+                self.drag = Some((self.view, Drag::NewSelection(at)));
             }
         }
 
-        if let (Some(drag), Some(latest)) = (self.drag, latest) {
-            let now = to_image(latest);
-            match drag {
-                Drag::NewSelection(a) => {
-                    let rect = Rect::from_two_pos(p(a), now);
-                    // A mere click must not replace the selection with a sliver.
-                    if rect.width() * scale > 3.0 && rect.height() * scale > 3.0 {
+        // A button released outside its window arrives together with the pointer
+        // leaving, so the end of a drag must not depend on having a position.
+        if let Some((owner, drag)) = self.drag
+            && owner == self.view
+        {
+            // The last position is still known when the pointer has just left.
+            if let Some(latest) = latest.or_else(|| ctx.input(|i| i.pointer.interact_pos())) {
+                let now = to_image(latest);
+                match drag {
+                    Drag::NewSelection(a) => {
+                        let rect = Rect::from_two_pos(p(a), now);
+                        // A mere click must not replace the selection with a sliver.
+                        if rect.width() * scale > 3.0 && rect.height() * scale > 3.0 {
+                            self.selection = Some(rect);
+                        }
+                    }
+                    Drag::MoveSelection { grab, start } => {
+                        let delta = (now - p(grab)).clamp(bounds.min - start.min, bounds.max - start.max);
+                        self.selection = Some(start.translate(delta));
+                    }
+                    Drag::Resize { anchor, start, x, y } => {
+                        let other = pos2(anchor.0, anchor.1);
+                        let mut rect = Rect::from_two_pos(other, now);
+                        if !x {
+                            (rect.min.x, rect.max.x) = (start.min.x, start.max.x);
+                        }
+                        if !y {
+                            (rect.min.y, rect.max.y) = (start.min.y, start.max.y);
+                        }
                         self.selection = Some(rect);
                     }
+                    Drag::Draw(a) => self.update_draft(a, (now.x, now.y), shift, ppp),
                 }
-                Drag::MoveSelection { grab, start } => {
-                    let delta = (now - p(grab)).clamp(bounds.min - start.min, bounds.max - start.max);
-                    self.selection = Some(start.translate(delta));
-                }
-                Drag::Resize { anchor, start, x, y } => {
-                    let other = pos2(anchor.0, anchor.1);
-                    let mut rect = Rect::from_two_pos(other, now);
-                    if !x {
-                        (rect.min.x, rect.max.x) = (start.min.x, start.max.x);
-                    }
-                    if !y {
-                        (rect.min.y, rect.max.y) = (start.min.y, start.max.y);
-                    }
-                    self.selection = Some(rect);
-                }
-                Drag::Draw(a) => self.update_draft(a, (now.x, now.y), shift, ppp),
             }
             if !ctx.input(|i| i.pointer.primary_down()) {
                 if matches!(drag, Drag::Draw(_)) {
@@ -643,7 +676,14 @@ impl Editor {
                 self.drag = None;
             }
         }
-        response.contains_pointer() || self.drag.is_some()
+        let dragging = self.drag.is_some_and(|(owner, _)| owner == self.view);
+        match latest {
+            Some(latest) if dragging || response.contains_pointer() => {
+                self.cursor = Some((self.view, ((latest - origin) / scale).to_pos2()));
+            }
+            _ if self.cursor.is_some_and(|(view, _)| view == self.view) => self.cursor = None,
+            _ => {}
+        }
     }
 
     fn update_draft(&mut self, a: Pt, mut b: Pt, shift: bool, ppp: f32) {
@@ -803,10 +843,14 @@ impl Editor {
     }
 
     fn paint_loupe(&mut self, ctx: &egui::Context, screen: Rect, origin: Pos2, scale: f32) {
-        let Some(at) = ctx.input(|i| i.pointer.latest_pos()) else {
+        let Some((_, q)) = self.cursor else {
             return;
         };
-        let q = (at - origin) / scale;
+        let at = origin + q.to_vec2() * scale;
+        // During a drag across monitors another window shows the pointer's spot.
+        if !screen.contains(at) {
+            return;
+        }
         let center = (q.x.floor() as i64, q.y.floor() as i64);
         let inside = center.0 >= 0 && center.1 >= 0;
         if !inside || center.0 >= self.composite.width() as i64 || center.1 >= self.composite.height() as i64 {
@@ -891,7 +935,10 @@ impl Editor {
         // Hidden while dragging so that it never gets in the way.
         if matches!(
             self.drag,
-            Some(Drag::NewSelection(_) | Drag::MoveSelection { .. } | Drag::Resize { .. })
+            Some((
+                _,
+                Drag::NewSelection(_) | Drag::MoveSelection { .. } | Drag::Resize { .. }
+            ))
         ) {
             return;
         }
@@ -1019,23 +1066,15 @@ impl Editor {
 impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let screen = ui.max_rect();
-        let ppp = ctx.pixels_per_point();
-        let size = self.bounds().size();
-        // Native pixels when the image fits, scaled down otherwise.
-        let scale = (1.0 / ppp).min(screen.width() / size.x).min(screen.height() / size.y);
-        let offset = (screen.size() - size * scale) / 2.0;
-        let origin = screen.min + vec2((offset.x * ppp).round() / ppp, (offset.y * ppp).round() / ppp);
-
-        self.keyboard(&ctx);
-        let over_picture = self.pointer(ui, origin, scale);
-        self.paint(ui, origin, scale);
-        let area = self
-            .selection
-            .map(|sel| Rect::from_min_size(origin + sel.min.to_vec2() * scale, sel.size() * scale));
-        self.toolbar(&ctx, screen, area);
-        if self.loupe.enabled && over_picture && !egui::Popup::is_any_open(&ctx) {
-            self.paint_loupe(&ctx, screen, origin, scale);
+        self.show(ui, 0);
+        for view in 1..self.screens.len() {
+            let builder = crate::editor_window().with_monitor(self.screens[view].monitor);
+            ctx.show_viewport_immediate(ViewportId::from_hash_of(("monitor", view)), builder, |ui, _| {
+                if ui.input(|i| i.viewport().close_requested()) {
+                    ui.ctx().send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+                }
+                self.show(ui, view);
+            });
         }
 
         // The second frame runs once the first one is on screen.
@@ -1048,6 +1087,50 @@ impl eframe::App for Editor {
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+impl Editor {
+    /// Draws one window and handles its input.
+    fn show(&mut self, ui: &mut Ui, view: usize) {
+        self.view = view;
+        let ctx = ui.ctx().clone();
+        let screen = ui.max_rect();
+        let ppp = ctx.pixels_per_point();
+        let (scale, origin) = if let Some(monitor) = self.screens.get(view) {
+            // This window shows exactly its monitor's part of the desktop.
+            let scale = screen.width() / monitor.rect.width();
+            (scale, screen.min - monitor.rect.min.to_vec2() * scale)
+        } else {
+            // Native pixels when the image fits, scaled down otherwise.
+            let size = self.bounds().size();
+            let scale = (1.0 / ppp).min(screen.width() / size.x).min(screen.height() / size.y);
+            let offset = (screen.size() - size * scale) / 2.0;
+            let origin = screen.min + vec2((offset.x * ppp).round() / ppp, (offset.y * ppp).round() / ppp);
+            (scale, origin)
+        };
+
+        self.keyboard(&ctx);
+        self.pointer(ui, origin, scale);
+        self.paint(ui, origin, scale);
+        let area = self
+            .selection
+            .map(|sel| Rect::from_min_size(origin + sel.min.to_vec2() * scale, sel.size() * scale));
+        if self.has_toolbar(view) {
+            self.toolbar(&ctx, screen, area);
+        }
+        if self.loupe.enabled && !egui::Popup::is_any_open(&ctx) {
+            self.paint_loupe(&ctx, screen, origin, scale);
+        }
+    }
+
+    /// One toolbar once something is selected; one on each monitor before that.
+    fn has_toolbar(&self, view: usize) -> bool {
+        let (Some(selection), true) = (self.selection, self.spans_monitors()) else {
+            return true;
+        };
+        let home = self.screens.iter().position(|s| s.rect.contains(selection.center()));
+        view == home.unwrap_or(0)
     }
 }
 

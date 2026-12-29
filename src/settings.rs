@@ -275,6 +275,12 @@ impl Settings {
         card(ui, "Screen", |ui| {
             toggle_row(
                 ui,
+                &mut c.region_all_screens,
+                "Select across all monitors",
+                "Region capture covers every monitor, wherever the pointer is.",
+            );
+            toggle_row(
+                ui,
                 &mut c.include_cursor,
                 "Mouse cursor",
                 "Include the pointer in screenshots.",

@@ -1,6 +1,6 @@
 [package]
 name = "fastshot"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Fast screenshot and annotation tool for KDE Plasma (Wayland)"
@@ -22,6 +22,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 serde = { version = "1", features = ["derive"] }
 tiny-skia = "0.12"
 toml = "1"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 webp = { version = "0.3", default-features = false }
 wl-clipboard-rs = "0.9"
 zbus = "5"

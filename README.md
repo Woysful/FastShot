@@ -32,7 +32,7 @@ does not show up). Free the <kbd>Print</kbd> key in Spectacle first, then assign
 
 | Command | Captures |
 |---|---|
-| `fastshot` | a region of the active monitor |
+| `fastshot` | a region of the active monitor, or of all monitors with `region_all_screens` |
 | `fastshot screen` | the active monitor |
 | `fastshot all` | all monitors |
 | `fastshot window` | the active window |
@@ -75,6 +75,7 @@ filename_template = "<yyyy>-<MM>/<title>--<yyyy>-<MM>-<dd>-(<HH>h-<mm>m)"
 format = "png"            # png, jpg, webp, avif, bmp, tiff, qoi
 quality = 90              # jpg, webp (100 = lossless), avif
 include_cursor = false
+region_all_screens = false  # region capture puts an editor window on every monitor
 window_decorations = true
 window_shadow = false
 notify = true             # the "Saved" notification has an "Open folder" button
@@ -90,6 +91,6 @@ counter `<#>` or `<####>`. `/` creates a sub-directory. Existing files are never
 
 ## Limitations
 
-- A region cannot span two monitors.
+- A region spans monitors only with `region_all_screens` or in *All screens* mode.
 - Drawn objects cannot be moved, only undone.
 - Only KWin is supported.

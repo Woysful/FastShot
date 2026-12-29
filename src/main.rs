@@ -5,6 +5,7 @@ mod config;
 mod editor;
 mod notify;
 mod output;
+mod outputs;
 mod reveal;
 mod settings;
 mod template;
@@ -26,6 +27,7 @@ use image::RgbaImage;
 use crate::capture::{KWin, Options, Target, WindowInfo};
 use crate::config::Config;
 use crate::editor::{CaptureMode, Loupe, Outcome, Session};
+use crate::outputs::Screen;
 use crate::template::Vars;
 
 /// Time for KWin to finish animating our closed window away before recapturing.
@@ -123,6 +125,16 @@ fn run(cli: Cli) -> Result<()> {
         }
         _ => capture_screen(&mode, &config)?,
     };
+    let screens = if spans_monitors(capture_mode, &config) {
+        outputs::list()
+            .map(|list| outputs::screens(&list, image.width(), image.height()))
+            .unwrap_or_else(|e| {
+                eprintln!("fastshot: monitor layout unknown, using one window: {e:#}");
+                Vec::new()
+            })
+    } else {
+        Vec::new()
+    };
     if let Some(start) = timing {
         eprintln!("fastshot: frame captured after {} ms", start.elapsed().as_millis());
     }
@@ -143,7 +155,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         (list, capture_mode, loupe)
     } else {
-        let session = edit(image, config.accent_color.clone(), capture_mode, loupe, timing)?;
+        let session = edit(image, screens, config.accent_color.clone(), capture_mode, loupe, timing)?;
         (session.outcome.into_iter().collect(), session.mode, session.loupe)
     };
 
@@ -160,6 +172,11 @@ fn run(cli: Cli) -> Result<()> {
         finish(outcome, &config, &window, label(final_mode))?;
     }
     Ok(())
+}
+
+/// Whether the editor should cover every monitor with its own window.
+fn spans_monitors(mode: CaptureMode, config: &Config) -> bool {
+    mode == CaptureMode::AllScreens || (mode == CaptureMode::Region && config.region_all_screens)
 }
 
 /// Value of `<mode>` in file names.
@@ -212,6 +229,7 @@ fn capture_screen(mode: &Mode, config: &Config) -> Result<(RgbaImage, WindowInfo
         Mode::All => (Target::Workspace, CaptureMode::AllScreens),
         Mode::Window => (Target::ActiveWindow, CaptureMode::Window),
         Mode::Pick => (Target::PickWindow, CaptureMode::PickWindow),
+        _ if config.region_all_screens => (Target::Workspace, CaptureMode::Region),
         _ => (Target::Screen, CaptureMode::Region),
     };
     let kwin = KWin::connect()?;
@@ -233,19 +251,35 @@ fn capture_screen(mode: &Mode, config: &Config) -> Result<(RgbaImage, WindowInfo
     Ok((shot.image, window, capture_mode))
 }
 
-fn edit(image: RgbaImage, accent: String, mode: CaptureMode, loupe: Loupe, timing: Option<Instant>) -> Result<Session> {
+/// Settings shared by every editor window.
+pub fn editor_window() -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default()
+        .with_app_id(APP_ID)
+        .with_title("FastShot")
+        .with_decorations(false)
+        .with_fullscreen(true)
+}
+
+fn edit(
+    image: RgbaImage,
+    screens: Vec<Screen>,
+    accent: String,
+    mode: CaptureMode,
+    loupe: Loupe,
+    timing: Option<Instant>,
+) -> Result<Session> {
     let session = Arc::new(Mutex::new(Session {
         outcome: None,
         mode,
         loupe,
     }));
     let shared = session.clone();
+    let mut viewport = editor_window();
+    if let Some(first) = screens.first() {
+        viewport = viewport.with_monitor(first.monitor);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id(APP_ID)
-            .with_title("FastShot")
-            .with_decorations(false)
-            .with_fullscreen(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -253,7 +287,7 @@ fn edit(image: RgbaImage, accent: String, mode: CaptureMode, loupe: Loupe, timin
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx, theme::parse(&accent));
-            Ok(Box::new(editor::Editor::new(image, shared, timing)))
+            Ok(Box::new(editor::Editor::new(image, screens, shared, timing)))
         }),
     )
     .map_err(|e| anyhow!("could not open the window: {e}"))?;

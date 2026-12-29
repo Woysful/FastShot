@@ -51,6 +51,8 @@ pub struct Config {
     /// 1..=100. Used by jpg, webp (100 = lossless) and avif.
     pub quality: u8,
     pub include_cursor: bool,
+    /// Region capture shows every monitor, one editor window on each.
+    pub region_all_screens: bool,
     pub window_decorations: bool,
     pub window_shadow: bool,
     pub notify: bool,
@@ -74,6 +76,7 @@ impl Default for Config {
             format: Format::Png,
             quality: 90,
             include_cursor: false,
+            region_all_screens: false,
             window_decorations: true,
             window_shadow: false,
             notify: true,
