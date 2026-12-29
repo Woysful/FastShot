@@ -194,6 +194,13 @@ impl Settings {
                     ui.add(edit.desired_width(ui.available_width()));
                 });
             });
+            ui.add_space(6.0);
+            toggle_row(
+                ui,
+                &mut self.config.open_folder,
+                "Open folder after saving",
+                "Shows the new file in the file manager.",
+            );
         });
 
         let c = &mut self.config;

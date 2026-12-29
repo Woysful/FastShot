@@ -54,6 +54,8 @@ pub struct Config {
     pub window_decorations: bool,
     pub window_shadow: bool,
     pub notify: bool,
+    /// Show the file in the file manager after saving.
+    pub open_folder: bool,
     /// `#rrggbb`
     pub accent_color: String,
     pub magnifier: bool,
@@ -75,6 +77,7 @@ impl Default for Config {
             window_decorations: true,
             window_shadow: false,
             notify: true,
+            open_folder: false,
             accent_color: crate::theme::DEFAULT_ACCENT.into(),
             magnifier: false,
             magnifier_zoom: 4.0,

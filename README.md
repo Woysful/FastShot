@@ -77,7 +77,8 @@ quality = 90              # jpg, webp (100 = lossless), avif
 include_cursor = false
 window_decorations = true
 window_shadow = false
-notify = true
+notify = true             # the "Saved" notification has an "Open folder" button
+open_folder = false       # show the file in the file manager after saving
 accent_color = "#ffb224"
 magnifier = false         # remembered when changed in the editor
 magnifier_zoom = 4.0      # 2 to 16

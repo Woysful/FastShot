@@ -5,10 +5,12 @@ mod config;
 mod editor;
 mod notify;
 mod output;
+mod reveal;
 mod settings;
 mod template;
 mod theme;
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -69,6 +71,8 @@ enum Mode {
     Config,
     #[command(hide = true)]
     ServeClipboard,
+    #[command(hide = true)]
+    NotifySaved { file: PathBuf },
 }
 
 fn main() {
@@ -84,6 +88,7 @@ fn run(cli: Cli) -> Result<()> {
     let mode = cli.mode.unwrap_or(Mode::Area);
     match mode {
         Mode::ServeClipboard => return clipboard::serve(),
+        Mode::NotifySaved { file } => return notify::saved(&file),
         Mode::Config => return settings::run(Config::load().unwrap_or_default()),
         _ => {}
     }
@@ -189,7 +194,7 @@ fn remember(loupe: Loupe) -> Result<()> {
 }
 
 /// Starts another FastShot process that outlives this one.
-fn spawn_self(args: &[&str]) -> Result<()> {
+fn spawn_self<S: AsRef<OsStr>>(args: &[S]) -> Result<()> {
     Command::new(std::env::current_exe()?)
         .args(args)
         .stdin(Stdio::null())
@@ -294,7 +299,11 @@ fn finish(outcome: Outcome, config: &Config, window: &WindowInfo, mode: &'static
             };
             println!("{}", path.display());
             if config.notify {
-                notify::show("Saved", &path.display().to_string(), Some(&path));
+                // A separate process waits for the notification's button.
+                spawn_self(&[OsStr::new("notify-saved"), path.as_os_str()])?;
+            }
+            if config.open_folder {
+                reveal::show_in_folder(&path, None)?;
             }
         }
     }
