@@ -88,6 +88,9 @@ pub fn apply(ctx: &egui::Context, color: Color32) {
         v.selection.bg_fill = color.gamma_multiply(0.35);
         v.selection.stroke = Stroke::new(1.0, color);
         v.slider_trailing_fill = true;
+        // Menus and the colour picker match the toolbar.
+        v.menu_corner_radius = CornerRadius::same(12);
+        v.window_corner_radius = CornerRadius::same(12);
         for w in [
             &mut v.widgets.noninteractive,
             &mut v.widgets.inactive,

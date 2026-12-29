@@ -6,8 +6,9 @@ use std::time::Instant;
 use ab_glyph::FontVec;
 use eframe::egui::epaint::RectShape;
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, Event, Id, ImeEvent, Key, LayerId, Modifiers, MouseWheelUnit, Order, Pos2,
-    Rect, Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, pos2, vec2,
+    self, Color32, CornerRadius, CursorIcon, Event, Id, ImeEvent, Key, LayerId, Modifiers, MouseWheelUnit, Order,
+    PopupCloseBehavior, Pos2, Rect, Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    ViewportCommand, pos2, vec2,
 };
 use image::{Pixel, Rgba, RgbaImage, imageops};
 
@@ -308,11 +309,22 @@ impl Editor {
 
     /// True when it is safe to throw the drawing away for `action`.
     fn confirm(&mut self, action: Action, confirmed: Option<Action>) -> bool {
-        let safe = confirmed == Some(action) || (self.items.is_empty() && self.draft.is_none());
+        let safe = confirmed == Some(action) || !self.has_drawing();
         if !safe {
             self.pending = Some(action);
         }
         safe
+    }
+
+    fn has_drawing(&self) -> bool {
+        !self.items.is_empty() || self.draft.is_some()
+    }
+
+    /// Whether choosing `target` now would only ask to be clicked again.
+    fn needs_confirmation(&self, target: CaptureMode) -> bool {
+        let new_frame = !(self.mode.is_monitor() && target.is_monitor())
+            && (self.mode != target || target == CaptureMode::PickWindow);
+        new_frame && self.has_drawing() && self.pending != Some(Action::Mode(target))
     }
 
     fn switch_mode(&mut self, ctx: &egui::Context, target: CaptureMode, confirmed: Option<Action>) {
@@ -917,18 +929,31 @@ impl Editor {
                 self.pending.is_some_and(is_mode),
                 "Capture mode",
             );
-            egui::Popup::menu(&response).show(|ui| {
-                for (mode, name) in CAPTURE_MODES {
-                    let label = if self.pending == Some(Action::Mode(mode)) {
-                        format!("{name}: click again to discard the drawing")
-                    } else {
-                        name.to_owned()
-                    };
-                    if ui.selectable_label(self.mode == mode, label).clicked() {
-                        action = Some(Action::Mode(mode));
+            // Lined up with the toolbar: same padding and radii, icons under the button.
+            egui::Popup::menu(&response)
+                .anchor(response.rect.expand(MENU_PADDING))
+                .gap(6.0)
+                .frame(menu_frame())
+                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (mode, name) in CAPTURE_MODES {
+                        let row = if self.pending == Some(Action::Mode(mode)) {
+                            menu_row(ui, mode, "Click again to discard", Row::Confirm)
+                        } else if self.mode == mode {
+                            menu_row(ui, mode, name, Row::Selected)
+                        } else {
+                            menu_row(ui, mode, name, Row::Plain)
+                        };
+                        if row.clicked() {
+                            // Stays open only while a second click is needed.
+                            if !self.needs_confirmation(mode) {
+                                ui.close();
+                            }
+                            action = Some(Action::Mode(mode));
+                        }
                     }
-                }
-            });
+                });
             ui.separator();
         }
         for (tool, _, hint) in TOOLS {
@@ -1039,7 +1064,58 @@ enum Icon {
     Close,
 }
 
-/// Square button with a vector icon drawn on a 20×20 grid.
+const MENU_PADDING: f32 = 6.0;
+
+fn menu_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(MENU_PADDING)
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: Color32::from_black_alpha(110),
+        })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Row {
+    Plain,
+    Selected,
+    Confirm,
+}
+
+/// One entry of the capture mode menu: the mode's icon and its name.
+fn menu_row(ui: &mut Ui, mode: CaptureMode, name: &str, row: Row) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(216.0, 34.0), Sense::click());
+    let (fill, ink) = match row {
+        Row::Confirm => (theme::accent(), theme::on_accent()),
+        Row::Selected => (theme::accent().gamma_multiply(0.18), theme::accent_text()),
+        Row::Plain if response.hovered() => (BORDER, INK),
+        Row::Plain => (Color32::TRANSPARENT, INK),
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8.0, fill);
+    // Same horizontal centre as the icon of a toolbar button.
+    paint_icon(
+        painter,
+        pos2(rect.left() + 15.0, rect.center().y),
+        Icon::Mode(mode),
+        ink,
+    );
+    painter.text(
+        pos2(rect.left() + 38.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::proportional(14.0),
+        ink,
+    );
+    response
+}
+
+/// Square toolbar button with a vector icon.
 fn button(ui: &mut Ui, icon: Icon, active: bool, hint: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
     let painter = ui.painter();
@@ -1049,8 +1125,14 @@ fn button(ui: &mut Ui, icon: Icon, active: bool, hint: &str) -> Response {
         painter.rect_filled(rect, 8.0, BORDER);
     }
     let ink = if active { theme::on_accent() } else { INK };
+    paint_icon(painter, rect.center(), icon, ink);
+    response.on_hover_text(hint)
+}
+
+/// Draws an icon on a 20×20 grid around `center`.
+fn paint_icon(painter: &egui::Painter, center: Pos2, icon: Icon, ink: Color32) {
     let line = Stroke::new(1.6, ink);
-    let at = |x: f32, y: f32| rect.center() + vec2(x - 10.0, y - 10.0);
+    let at = |x: f32, y: f32| center + vec2(x - 10.0, y - 10.0);
     let path = |points: &[(f32, f32)]| {
         painter.add(egui::Shape::line(points.iter().map(|&(x, y)| at(x, y)).collect(), line));
     };
@@ -1190,5 +1272,4 @@ fn button(ui: &mut Ui, icon: Icon, active: bool, hint: &str) -> Response {
             path(&[(15.0, 5.0), (5.0, 15.0)]);
         }
     }
-    response.on_hover_text(hint)
 }
