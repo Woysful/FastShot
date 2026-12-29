@@ -4,14 +4,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ab_glyph::FontVec;
+use eframe::egui::epaint::RectShape;
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, Event, Id, ImeEvent, Key, Modifiers, Order, Pos2, Rect, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, pos2, vec2,
+    self, Color32, CornerRadius, CursorIcon, Event, Id, ImeEvent, Key, LayerId, Modifiers, MouseWheelUnit, Order, Pos2,
+    Rect, Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
-use image::{RgbaImage, imageops};
+use image::{Pixel, Rgba, RgbaImage, imageops};
 
 use crate::annotate::{self, Annotation, Patch, Pt, Shape};
-use crate::theme::{ACCENT, BORDER, INK, PANEL};
+use crate::theme::{self, BORDER, INK, PANEL};
 
 const SWATCHES: [Color32; 6] = [
     Color32::from_rgb(255, 59, 71),
@@ -26,6 +27,62 @@ pub enum Outcome {
     Copy(RgbaImage),
     Save(RgbaImage),
     Settings,
+    /// Close the editor and take a new frame in another mode.
+    Recapture(CaptureMode),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptureMode {
+    Region,
+    Screen,
+    AllScreens,
+    Window,
+    PickWindow,
+    /// An image opened with `fastshot edit`.
+    File,
+}
+
+const CAPTURE_MODES: [(CaptureMode, &str); 5] = [
+    (CaptureMode::Region, "Region"),
+    (CaptureMode::Screen, "Current screen"),
+    (CaptureMode::AllScreens, "All screens"),
+    (CaptureMode::Window, "Active window"),
+    (CaptureMode::PickWindow, "Pick a window"),
+];
+
+impl CaptureMode {
+    /// Whether the frame is a picture of one monitor.
+    fn is_monitor(self) -> bool {
+        matches!(self, Self::Region | Self::Screen)
+    }
+}
+
+/// Magnifier settings; changes made in the editor are remembered.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Loupe {
+    pub enabled: bool,
+    pub zoom: f32,
+    pub size: f32,
+}
+
+impl Loupe {
+    pub const ZOOM: std::ops::RangeInclusive<f32> = 2.0..=16.0;
+    pub const SIZE: std::ops::RangeInclusive<f32> = 100.0..=400.0;
+
+    fn clamped(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            zoom: self.zoom.clamp(*Self::ZOOM.start(), *Self::ZOOM.end()),
+            size: self.size.clamp(*Self::SIZE.start(), *Self::SIZE.end()),
+        }
+    }
+}
+
+/// What the editor reports back when its window closes.
+pub struct Session {
+    pub outcome: Option<Outcome>,
+    pub mode: CaptureMode,
+    pub loupe: Loupe,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,8 +112,10 @@ const TOOLS: [(Tool, Key, &str); 10] = [
     (Tool::Blur, Key::B, "Gaussian blur (B)"),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Action {
+    Mode(CaptureMode),
+    ToggleLoupe,
     Copy,
     Save,
     Undo,
@@ -88,7 +147,7 @@ struct Item {
 }
 
 /// A texture and its position in image pixels.
-type Placed = (TextureHandle, u32, u32);
+type Placed = (TextureHandle, Patch);
 
 pub struct Editor {
     base: RgbaImage,
@@ -108,11 +167,20 @@ pub struct Editor {
     drag: Option<Drag>,
     toolbar_size: Vec2,
     font: FontVec,
-    outcome: Arc<Mutex<Option<Outcome>>>,
-    /// Settings was clicked once while there is a drawing to lose.
-    confirm_discard: bool,
+    session: Arc<Mutex<Session>>,
+    mode: CaptureMode,
+    loupe: Loupe,
+    loupe_texture: Option<TextureHandle>,
+    /// Clicked once; it would discard the drawing, so it needs a second click.
+    pending: Option<Action>,
+    /// The primary button was already held on the picture in the previous frame.
+    was_down: bool,
     /// Frames drawn so far, when startup timing was requested.
     timing: Option<(Instant, u32)>,
+}
+
+fn is_mode(action: Action) -> bool {
+    matches!(action, Action::Mode(_))
 }
 
 fn p(pt: Pt) -> Pos2 {
@@ -126,12 +194,11 @@ fn upload(ctx: &egui::Context, image: &RgbaImage) -> TextureHandle {
 }
 
 impl Editor {
-    pub fn new(
-        image: RgbaImage,
-        select_all: bool,
-        outcome: Arc<Mutex<Option<Outcome>>>,
-        timing: Option<Instant>,
-    ) -> Self {
+    pub fn new(image: RgbaImage, session: Arc<Mutex<Session>>, timing: Option<Instant>) -> Self {
+        let (mode, loupe) = {
+            let s = session.lock().unwrap_or_else(|e| e.into_inner());
+            (s.mode, s.loupe.clamped())
+        };
         let full = Rect::from_min_size(Pos2::ZERO, vec2(image.width() as f32, image.height() as f32));
         Self {
             composite: image.clone(),
@@ -141,7 +208,7 @@ impl Editor {
             redo: Vec::new(),
             draft: None,
             rendered_draft: None,
-            selection: select_all.then_some(full),
+            selection: (mode != CaptureMode::Region).then_some(full),
             tool: Tool::Select,
             color: SWATCHES[0],
             size: 4.0,
@@ -149,8 +216,12 @@ impl Editor {
             drag: None,
             toolbar_size: Vec2::ZERO,
             font: annotate::load_font(),
-            outcome,
-            confirm_discard: false,
+            session,
+            mode,
+            loupe,
+            loupe_texture: None,
+            pending: None,
+            was_down: false,
             timing: timing.map(|start| (start, 0)),
         }
     }
@@ -219,19 +290,59 @@ impl Editor {
         imageops::crop_imm(&self.composite, x, y, w, h).to_image()
     }
 
+    /// Publishes the current state for the caller of the editor.
+    fn report(&self, outcome: Option<Outcome>) {
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        session.mode = self.mode;
+        session.loupe = self.loupe;
+        if outcome.is_some() {
+            session.outcome = outcome;
+        }
+    }
+
     fn finish(&mut self, ctx: &egui::Context, outcome: Outcome) {
-        *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        self.report(Some(outcome));
         // The work happens after the window is gone, so closing feels instant.
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    fn run(&mut self, ctx: &egui::Context, action: Action) {
-        let confirmed = std::mem::take(&mut self.confirm_discard);
-        match action {
-            Action::Settings if confirmed || (self.items.is_empty() && self.draft.is_none()) => {
-                self.finish(ctx, Outcome::Settings);
+    /// True when it is safe to throw the drawing away for `action`.
+    fn confirm(&mut self, action: Action, confirmed: Option<Action>) -> bool {
+        let safe = confirmed == Some(action) || (self.items.is_empty() && self.draft.is_none());
+        if !safe {
+            self.pending = Some(action);
+        }
+        safe
+    }
+
+    fn switch_mode(&mut self, ctx: &egui::Context, target: CaptureMode, confirmed: Option<Action>) {
+        // Region and screen share the frozen frame, so nothing is lost.
+        if self.mode.is_monitor() && target.is_monitor() {
+            if self.mode != target {
+                self.mode = target;
+                self.selection = (target == CaptureMode::Screen).then(|| self.bounds());
+                self.report(None);
             }
-            Action::Settings => self.confirm_discard = true,
+        } else if (self.mode != target || target == CaptureMode::PickWindow)
+            && self.confirm(Action::Mode(target), confirmed)
+        {
+            self.finish(ctx, Outcome::Recapture(target));
+        }
+    }
+
+    fn run(&mut self, ctx: &egui::Context, action: Action) {
+        let confirmed = self.pending.take();
+        match action {
+            Action::Mode(target) => self.switch_mode(ctx, target, confirmed),
+            Action::ToggleLoupe => {
+                self.loupe.enabled = !self.loupe.enabled;
+                self.report(None);
+            }
+            Action::Settings => {
+                if self.confirm(action, confirmed) {
+                    self.finish(ctx, Outcome::Settings);
+                }
+            }
             Action::Undo => self.undo(),
             Action::Redo => self.redo(),
             Action::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -275,9 +386,29 @@ impl Editor {
                     modifiers,
                     ..
                 } => self.key(ctx, key, modifiers, typing),
+                Event::MouseWheel {
+                    unit, delta, modifiers, ..
+                } if self.loupe.enabled => self.wheel(unit, delta, modifiers),
                 _ => {}
             }
         }
+    }
+
+    /// Ctrl+wheel changes the zoom, Alt+wheel the size.
+    fn wheel(&mut self, unit: MouseWheelUnit, delta: Vec2, modifiers: Modifiers) {
+        let raw = if delta.y != 0.0 { delta.y } else { delta.x };
+        // Touchpads report points; a wheel notch is one line.
+        let steps = match unit {
+            MouseWheelUnit::Point => raw / 50.0,
+            MouseWheelUnit::Line | MouseWheelUnit::Page => raw,
+        };
+        if modifiers.command {
+            self.loupe.zoom *= 1.25f32.powf(steps);
+        } else if modifiers.alt {
+            self.loupe.size += 20.0 * steps;
+        }
+        self.loupe = self.loupe.clamped();
+        self.report(None);
     }
 
     fn key(&mut self, ctx: &egui::Context, key: Key, modifiers: Modifiers, typing: bool) {
@@ -317,6 +448,7 @@ impl Editor {
             // An open colour picker consumes Escape first.
             Key::Escape if !egui::Popup::is_any_open(ctx) => self.run(ctx, Action::Close),
             Key::Enter => self.run(ctx, Action::Copy),
+            Key::Z => self.run(ctx, Action::ToggleLoupe),
             _ => {
                 if let Some((tool, ..)) = TOOLS.iter().find(|(_, k, _)| *k == key) {
                     self.tool = *tool;
@@ -378,7 +510,8 @@ impl Editor {
         ]
     }
 
-    fn pointer(&mut self, ui: &mut Ui, origin: Pos2, scale: f32) {
+    /// Returns whether the pointer is over the picture rather than a toolbar.
+    fn pointer(&mut self, ui: &mut Ui, origin: Pos2, scale: f32) -> bool {
         let ctx = ui.ctx().clone();
         let response = ui.allocate_rect(ui.max_rect(), Sense::click_and_drag());
         let ppp = ctx.pixels_per_point();
@@ -428,9 +561,14 @@ impl Editor {
             ctx.set_cursor_icon(cursor);
         }
 
-        // A quick click may be pressed and released within a single frame.
-        if pressed
-            && (response.is_pointer_button_down_on() || response.clicked())
+        // egui may report the widget as held only one frame after the press, so watch
+        // for the change. A quick click can also start and end within one frame.
+        let down = response.is_pointer_button_down_on();
+        let started = (down && !self.was_down) || (pressed && response.clicked());
+        self.was_down = down;
+        // A click that closes a menu or colour picker must not draw anything.
+        if started
+            && !egui::Popup::is_any_open(&ctx)
             && let Some(press) = press.or(response.interact_pointer_pos())
         {
             let at = to_image(press);
@@ -493,6 +631,7 @@ impl Editor {
                 self.drag = None;
             }
         }
+        response.contains_pointer() || self.drag.is_some()
     }
 
     fn update_draft(&mut self, a: Pt, mut b: Pt, shift: bool, ppp: f32) {
@@ -574,14 +713,15 @@ impl Editor {
                 let patch = annotate::render(&self.composite, annotation, &self.font);
                 (
                     annotation.clone(),
-                    patch.map(|patch| (upload(&ctx, &patch.image), patch.x, patch.y)),
+                    patch.map(|patch| (upload(&ctx, &patch.image), patch)),
                 )
             });
         }
-        if let Some((_, Some((texture, x, y)))) = &self.rendered_draft {
-            draw(texture, *x, *y);
+        if let Some((_, Some((texture, patch)))) = &self.rendered_draft {
+            draw(texture, patch.x, patch.y);
         }
 
+        let accent = theme::accent();
         let dim = Color32::from_black_alpha(125);
         let full = to_screen(Pos2::ZERO, bounds.size());
         let Some(sel) = self.selection else {
@@ -610,9 +750,9 @@ impl Editor {
         ] {
             painter.rect_filled(shade, 0.0, dim);
         }
-        painter.rect_stroke(area, 0.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
+        painter.rect_stroke(area, 0.0, Stroke::new(1.5, accent), StrokeKind::Outside);
         for (at, ..) in Self::handles(area, sel) {
-            painter.circle(at, 4.5, Color32::WHITE, Stroke::new(1.5, ACCENT));
+            painter.circle(at, 4.5, Color32::WHITE, Stroke::new(1.5, accent));
         }
 
         let label = format!("{} × {}", sel.width().round(), sel.height().round());
@@ -623,6 +763,97 @@ impl Editor {
         }
         painter.rect_filled(Rect::from_min_size(at, galley.size() + vec2(12.0, 6.0)), 6.0, PANEL);
         painter.galley(at + vec2(6.0, 3.0), galley, INK);
+    }
+
+    /// Pixels around the pointer, taken from exactly what would be exported.
+    fn loupe_image(&self, center: (i64, i64), count: u32) -> RgbaImage {
+        let half = (count / 2) as i64;
+        let (left, top) = (center.0 - half, center.1 - half);
+        let draft = self
+            .rendered_draft
+            .as_ref()
+            .and_then(|(_, p)| p.as_ref())
+            .map(|(_, p)| p);
+        RgbaImage::from_fn(count, count, |x, y| {
+            let (ix, iy) = (left + x as i64, top + y as i64);
+            if ix < 0 || iy < 0 || ix >= self.composite.width() as i64 || iy >= self.composite.height() as i64 {
+                return Rgba([18, 18, 18, 255]);
+            }
+            let mut pixel = *self.composite.get_pixel(ix as u32, iy as u32);
+            if let Some(patch) = draft {
+                let (px, py) = (ix - patch.x as i64, iy - patch.y as i64);
+                if px >= 0 && py >= 0 && px < patch.image.width() as i64 && py < patch.image.height() as i64 {
+                    pixel.blend(patch.image.get_pixel(px as u32, py as u32));
+                }
+            }
+            pixel
+        })
+    }
+
+    fn paint_loupe(&mut self, ctx: &egui::Context, screen: Rect, origin: Pos2, scale: f32) {
+        let Some(at) = ctx.input(|i| i.pointer.latest_pos()) else {
+            return;
+        };
+        let q = (at - origin) / scale;
+        let center = (q.x.floor() as i64, q.y.floor() as i64);
+        let inside = center.0 >= 0 && center.1 >= 0;
+        if !inside || center.0 >= self.composite.width() as i64 || center.1 >= self.composite.height() as i64 {
+            return;
+        }
+
+        let size = self.loupe.size;
+        // Size of one image pixel inside the magnifier.
+        let cell = scale * self.loupe.zoom;
+        let count = (size / cell).ceil() as u32 | 1;
+        let image = self.loupe_image(center, count);
+        let [r, g, b, _] = image.get_pixel(count / 2, count / 2).0;
+        let color = egui::ColorImage::from_rgba_unmultiplied([count as usize; 2], image.as_raw());
+        match &mut self.loupe_texture {
+            Some(texture) => texture.set(color, TextureOptions::NEAREST),
+            None => self.loupe_texture = Some(ctx.load_texture("loupe", color, TextureOptions::NEAREST)),
+        }
+        let Some(texture) = &self.loupe_texture else {
+            return;
+        };
+
+        // Below and right of the pointer, flipped when that would leave the screen.
+        let gap = 24.0;
+        let mut corner = at + vec2(gap, gap);
+        if corner.x + size > screen.right() {
+            corner.x = at.x - gap - size;
+        }
+        if corner.y + size + 30.0 > screen.bottom() {
+            corner.y = at.y - gap - size - 30.0;
+        }
+        let rect = Rect::from_min_size(corner, Vec2::splat(size));
+        let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("loupe")));
+        let visible = size / (count as f32 * cell);
+        let uv = Rect::from_center_size(pos2(0.5, 0.5), Vec2::splat(visible));
+        painter.add(
+            RectShape::filled(rect, CornerRadius::same((size / 2.0) as u8), Color32::WHITE)
+                .with_texture(texture.id(), uv),
+        );
+
+        let middle = rect.center();
+        let radius = size / 2.0;
+        let guide = Stroke::new(1.0, theme::accent().gamma_multiply(0.7));
+        let half = cell / 2.0;
+        painter.line_segment([middle - vec2(radius, 0.0), middle - vec2(half, 0.0)], guide);
+        painter.line_segment([middle + vec2(half, 0.0), middle + vec2(radius, 0.0)], guide);
+        painter.line_segment([middle - vec2(0.0, radius), middle - vec2(0.0, half)], guide);
+        painter.line_segment([middle + vec2(0.0, half), middle + vec2(0.0, radius)], guide);
+        let target = Rect::from_center_size(middle, Vec2::splat(cell));
+        painter.rect_stroke(target, 0.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
+        painter.circle_stroke(middle, radius, Stroke::new(3.0, theme::accent()));
+
+        let text = format!(
+            "{}, {}  ·  #{r:02X}{g:02X}{b:02X}  ·  {:.1}×",
+            center.0, center.1, self.loupe.zoom
+        );
+        let galley = painter.layout_no_wrap(text, egui::FontId::monospace(12.0), INK);
+        let label = Rect::from_center_size(pos2(middle.x, rect.bottom() + 16.0), galley.size() + vec2(14.0, 8.0));
+        painter.rect_filled(label, 7.0, PANEL);
+        painter.galley(label.min + vec2(7.0, 4.0), galley, INK);
     }
 
     /// Above the selection when it fits, else below it, else inside its top edge.
@@ -679,8 +910,29 @@ impl Editor {
     fn toolbar_contents(&mut self, ui: &mut Ui) -> Option<Action> {
         let mut action = None;
         ui.spacing_mut().item_spacing.x = 2.0;
+        if self.mode != CaptureMode::File {
+            let response = button(
+                ui,
+                Icon::Mode(self.mode),
+                self.pending.is_some_and(is_mode),
+                "Capture mode",
+            );
+            egui::Popup::menu(&response).show(|ui| {
+                for (mode, name) in CAPTURE_MODES {
+                    let label = if self.pending == Some(Action::Mode(mode)) {
+                        format!("{name}: click again to discard the drawing")
+                    } else {
+                        name.to_owned()
+                    };
+                    if ui.selectable_label(self.mode == mode, label).clicked() {
+                        action = Some(Action::Mode(mode));
+                    }
+                }
+            });
+            ui.separator();
+        }
         for (tool, _, hint) in TOOLS {
-            if button(ui, Icon::Tool(tool), self.tool == tool, hint) {
+            if button(ui, Icon::Tool(tool), self.tool == tool, hint).clicked() {
                 self.commit_draft(ui.ctx());
                 self.tool = tool;
             }
@@ -705,29 +957,34 @@ impl Editor {
         if matches!(self.tool, Tool::Rect | Tool::Ellipse) {
             ui.checkbox(&mut self.filled, "Fill");
         }
+        let hint = "Magnifier (Z)\nCtrl+wheel: zoom, Alt+wheel: size";
+        if button(ui, Icon::Loupe, self.loupe.enabled, hint).clicked() {
+            action = Some(Action::ToggleLoupe);
+        }
         ui.separator();
-        if button(ui, Icon::Undo, false, "Undo (Ctrl+Z)") {
+        if button(ui, Icon::Undo, false, "Undo (Ctrl+Z)").clicked() {
             action = Some(Action::Undo);
         }
-        if button(ui, Icon::Redo, false, "Redo (Ctrl+Shift+Z)") {
+        if button(ui, Icon::Redo, false, "Redo (Ctrl+Shift+Z)").clicked() {
             action = Some(Action::Redo);
         }
         ui.separator();
-        if button(ui, Icon::Copy, false, "Copy (Ctrl+C, Enter)") {
+        if button(ui, Icon::Copy, false, "Copy (Ctrl+C, Enter)").clicked() {
             action = Some(Action::Copy);
         }
-        if button(ui, Icon::Save, false, "Save (Ctrl+S)") {
+        if button(ui, Icon::Save, false, "Save (Ctrl+S)").clicked() {
             action = Some(Action::Save);
         }
-        let tooltip = if self.confirm_discard {
+        let confirming = self.pending == Some(Action::Settings);
+        let tooltip = if confirming {
             "Click again to discard the drawing and open settings"
         } else {
             "Settings"
         };
-        if button(ui, Icon::Settings, self.confirm_discard, tooltip) {
+        if button(ui, Icon::Settings, confirming, tooltip).clicked() {
             action = Some(Action::Settings);
         }
-        if button(ui, Icon::Close, false, "Close (Esc)") {
+        if button(ui, Icon::Close, false, "Close (Esc)").clicked() {
             action = Some(Action::Close);
         }
         action
@@ -746,12 +1003,15 @@ impl eframe::App for Editor {
         let origin = screen.min + vec2((offset.x * ppp).round() / ppp, (offset.y * ppp).round() / ppp);
 
         self.keyboard(&ctx);
-        self.pointer(ui, origin, scale);
+        let over_picture = self.pointer(ui, origin, scale);
         self.paint(ui, origin, scale);
         let area = self
             .selection
             .map(|sel| Rect::from_min_size(origin + sel.min.to_vec2() * scale, sel.size() * scale));
         self.toolbar(&ctx, screen, area);
+        if self.loupe.enabled && over_picture && !egui::Popup::is_any_open(&ctx) {
+            self.paint_loupe(&ctx, screen, origin, scale);
+        }
 
         // The second frame runs once the first one is on screen.
         if let Some((start, frames)) = &mut self.timing {
@@ -768,6 +1028,8 @@ impl eframe::App for Editor {
 
 #[derive(Clone, Copy)]
 enum Icon {
+    Mode(CaptureMode),
+    Loupe,
     Tool(Tool),
     Undo,
     Redo,
@@ -778,15 +1040,15 @@ enum Icon {
 }
 
 /// Square button with a vector icon drawn on a 20×20 grid.
-fn button(ui: &mut Ui, icon: Icon, active: bool, hint: &str) -> bool {
+fn button(ui: &mut Ui, icon: Icon, active: bool, hint: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
     let painter = ui.painter();
     if active {
-        painter.rect_filled(rect, 8.0, ACCENT);
+        painter.rect_filled(rect, 8.0, theme::accent());
     } else if response.hovered() {
         painter.rect_filled(rect, 8.0, BORDER);
     }
-    let ink = if active { Color32::BLACK } else { INK };
+    let ink = if active { theme::on_accent() } else { INK };
     let line = Stroke::new(1.6, ink);
     let at = |x: f32, y: f32| rect.center() + vec2(x - 10.0, y - 10.0);
     let path = |points: &[(f32, f32)]| {
@@ -883,6 +1145,36 @@ fn button(ui: &mut Ui, icon: Icon, active: bool, hint: &str) -> bool {
             path(&[(6.0, 9.0), (10.0, 13.0), (14.0, 9.0)]);
             path(&[(3.0, 14.0), (3.0, 17.0), (17.0, 17.0), (17.0, 14.0)]);
         }
+        Icon::Loupe => {
+            painter.circle_stroke(at(8.5, 8.5), 5.5, line);
+            painter.line_segment([at(12.5, 12.5), at(17.0, 17.0)], Stroke::new(2.4, ink));
+        }
+        // A monitor, two monitors, a window and a pointer.
+        Icon::Mode(CaptureMode::Region | CaptureMode::File) => {
+            for (a, b) in [((3.0, 6.0), (3.0, 3.0)), ((3.0, 3.0), (6.0, 3.0))] {
+                path(&[a, b]);
+            }
+            path(&[(3.0, 10.0), (3.0, 14.0), (6.0, 14.0)]);
+            path(&[(10.0, 3.0), (14.0, 3.0), (14.0, 6.0)]);
+            path(&[(13.0, 9.0), (13.0, 17.0)]);
+            path(&[(9.0, 13.0), (17.0, 13.0)]);
+        }
+        Icon::Mode(CaptureMode::Screen) => {
+            outline(2.0, 4.0, 18.0, 14.0);
+            path(&[(7.0, 17.0), (13.0, 17.0)]);
+        }
+        Icon::Mode(CaptureMode::AllScreens) => {
+            outline(2.0, 3.0, 13.0, 11.0);
+            outline(8.0, 9.0, 18.0, 17.0);
+        }
+        Icon::Mode(CaptureMode::Window) => {
+            outline(3.0, 4.0, 17.0, 16.0);
+            path(&[(3.0, 8.0), (17.0, 8.0)]);
+        }
+        Icon::Mode(CaptureMode::PickWindow) => {
+            path(&[(12.0, 7.0), (12.0, 4.0), (3.0, 4.0), (3.0, 14.0), (7.0, 14.0)]);
+            path(&[(9.0, 8.0), (17.0, 12.0), (13.0, 13.0), (12.0, 17.0), (9.0, 8.0)]);
+        }
         Icon::Settings => {
             painter.circle_stroke(at(10.0, 10.0), 5.0, line);
             painter.circle_stroke(at(10.0, 10.0), 1.8, line);
@@ -898,5 +1190,5 @@ fn button(ui: &mut Ui, icon: Icon, active: bool, hint: &str) -> bool {
             path(&[(15.0, 5.0), (5.0, 15.0)]);
         }
     }
-    response.on_hover_text(hint).clicked()
+    response.on_hover_text(hint)
 }

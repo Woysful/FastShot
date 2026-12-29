@@ -45,6 +45,9 @@ With `screen`, `all`, `window` and `pick`, the `--save` and `--copy` flags skip 
 
 ## Editor
 
+The toolbar starts with the capture mode menu. Switching between *Region* and *Current screen* keeps the
+same frame and your drawing; the other modes take a new screenshot.
+
 | Key | Action |
 |---|---|
 | <kbd>Ctrl+C</kbd>, <kbd>Enter</kbd> | copy and close |
@@ -53,6 +56,8 @@ With `screen`, `all`, `window` and `pick`, the `--save` and `--copy` flags skip 
 | <kbd>Ctrl+A</kbd> | select everything |
 | <kbd>Esc</kbd> | close (while typing: discard the text) |
 | <kbd>V P L A R E M T X B</kbd> | select, pencil, line, arrow, rectangle, ellipse, highlighter, text, pixelate, blur |
+| <kbd>Z</kbd> | magnifier on or off |
+| <kbd>Ctrl</kbd>+wheel / <kbd>Alt</kbd>+wheel | magnifier zoom / size |
 | <kbd>Shift</kbd> while drawing | square, circle, 45° lines |
 | <kbd>Shift+Enter</kbd> in text | new line |
 
@@ -73,6 +78,10 @@ include_cursor = false
 window_decorations = true
 window_shadow = false
 notify = true
+accent_color = "#ffb224"
+magnifier = false         # remembered when changed in the editor
+magnifier_zoom = 4.0      # 2 to 16
+magnifier_size = 180.0    # 100 to 400
 ```
 
 Template tokens: `<yyyy> <yy> <MM> <dd> <HH> <mm> <ss> <ms> <unix> <title> <app> <mode> <w> <h>` and the

@@ -8,8 +8,9 @@ use eframe::egui::{
 };
 
 use crate::config::{Config, Format};
+use crate::editor::Loupe;
 use crate::template::Vars;
-use crate::theme::{self, ACCENT, BORDER, INK, MUTED, PANEL};
+use crate::theme::{self, BORDER, INK, MUTED, PANEL};
 
 /// Template tokens offered as buttons, with their tooltips.
 const TOKENS: [(&str, &str); 14] = [
@@ -42,6 +43,7 @@ const SHORTCUTS: [(&str, &str); 6] = [
 enum Page {
     Saving,
     Capture,
+    Editor,
     Shortcuts,
 }
 
@@ -80,11 +82,11 @@ fn switch(ui: &mut Ui, on: &mut bool) -> Response {
         response.mark_changed();
     }
     let t = ui.ctx().animate_bool(response.id, *on);
-    let track = if *on { ACCENT } else { BORDER };
+    let track = if *on { theme::accent() } else { BORDER };
     ui.painter().rect_filled(rect, 11.0, track);
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
-    ui.painter()
-        .circle_filled(egui::pos2(x, rect.center().y), 8.0, Color32::WHITE);
+    let knob = if *on { theme::on_accent() } else { Color32::WHITE };
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 8.0, knob);
     response
 }
 
@@ -100,8 +102,8 @@ fn toggle_row(ui: &mut Ui, on: &mut bool, title: &str, description: &str) {
 }
 
 fn primary_button(ui: &mut Ui, enabled: bool, text: &str) -> bool {
-    let button = egui::Button::new(RichText::new(text).color(Color32::BLACK).strong())
-        .fill(ACCENT)
+    let button = egui::Button::new(RichText::new(text).color(theme::on_accent()).strong())
+        .fill(theme::accent())
         .min_size(vec2(96.0, 32.0));
     ui.add_enabled(enabled, button).clicked()
 }
@@ -109,7 +111,7 @@ fn primary_button(ui: &mut Ui, enabled: bool, text: &str) -> bool {
 fn nav_item(ui: &mut Ui, selected: bool, text: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
     let fill = if selected {
-        ACCENT.gamma_multiply(0.18)
+        theme::accent().gamma_multiply(0.18)
     } else if response.hovered() {
         BORDER.gamma_multiply(0.5)
     } else {
@@ -121,7 +123,7 @@ fn nav_item(ui: &mut Ui, selected: bool, text: &str) -> bool {
         egui::Align2::LEFT_CENTER,
         text,
         egui::FontId::proportional(14.5),
-        if selected { ACCENT } else { INK },
+        if selected { theme::accent_text() } else { INK },
     );
     response.clicked()
 }
@@ -130,7 +132,7 @@ fn nav_item(ui: &mut Ui, selected: bool, text: &str) -> bool {
 fn logo(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
     let r = rect.shrink(3.0);
-    let stroke = Stroke::new(2.5, ACCENT);
+    let stroke = Stroke::new(2.5, theme::accent());
     for (corner, dx, dy) in [
         (r.left_top(), 6.0, 6.0),
         (r.right_top(), -6.0, 6.0),
@@ -222,7 +224,7 @@ impl Settings {
             ui.add_space(2.0);
             hint(ui, "Preview");
             let name = format!("{}.{}", preview.display(), c.format.extension());
-            ui.label(RichText::new(name).monospace().color(ACCENT));
+            ui.label(RichText::new(name).monospace().color(theme::accent_text()));
         });
 
         card(ui, "Image format", |ui| {
@@ -230,11 +232,11 @@ impl Settings {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for format in Format::ALL {
                     let selected = c.format == format;
-                    let color = if selected { Color32::BLACK } else { INK };
+                    let color = if selected { theme::on_accent() } else { INK };
                     let text = RichText::new(format.extension().to_uppercase()).color(color);
                     let mut button = egui::Button::new(text);
                     if selected {
-                        button = button.fill(ACCENT);
+                        button = button.fill(theme::accent());
                     }
                     if ui.add(button).clicked() {
                         c.format = format;
@@ -295,6 +297,57 @@ impl Settings {
         });
     }
 
+    fn editor_page(&mut self, ui: &mut Ui) {
+        let c = &mut self.config;
+        card(ui, "Accent colour", |ui| {
+            let current = theme::parse(&c.accent_color);
+            ui.horizontal(|ui| {
+                for (name, hex) in theme::PRESETS {
+                    let (rect, response) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+                    ui.painter().circle_filled(rect.center(), 11.0, theme::parse(hex));
+                    if current == theme::parse(hex) {
+                        ui.painter().circle_stroke(rect.center(), 14.5, Stroke::new(2.0, INK));
+                    }
+                    if response.on_hover_text(name).clicked() {
+                        c.accent_color = hex.into();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                let mut custom = current;
+                if ui.color_edit_button_srgba(&mut custom).changed() {
+                    c.accent_color = theme::to_hex(custom);
+                }
+                hint(ui, "Custom colour");
+            });
+        });
+        card(ui, "Magnifier", |ui| {
+            toggle_row(
+                ui,
+                &mut c.magnifier,
+                "Show magnifier",
+                "Zoomed pixels and colour under the pointer.",
+            );
+            ui.add_enabled_ui(c.magnifier, |ui| {
+                ui.spacing_mut().slider_width = 240.0;
+                ui.add(
+                    egui::Slider::new(&mut c.magnifier_zoom, Loupe::ZOOM)
+                        .text("Zoom")
+                        .max_decimals(1),
+                );
+                ui.add(
+                    egui::Slider::new(&mut c.magnifier_size, Loupe::SIZE)
+                        .text("Size")
+                        .max_decimals(0),
+                );
+            });
+            hint(
+                ui,
+                "In the editor: Z toggles it, Ctrl+wheel changes the zoom, Alt+wheel the size.",
+            );
+        });
+    }
+
     fn shortcuts_page(&mut self, ui: &mut Ui) {
         card(ui, "Assign keys in KDE", |ui| {
             hint(
@@ -330,6 +383,11 @@ impl Settings {
 
 impl eframe::App for Settings {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        // Preview a newly picked accent straight away.
+        let accent = theme::parse(&self.config.accent_color);
+        if accent != theme::accent() {
+            theme::apply(ui.ctx(), accent);
+        }
         if let Some(receiver) = &self.folder {
             match receiver.try_recv() {
                 Ok(folder) => {
@@ -352,7 +410,7 @@ impl eframe::App for Settings {
             ui.horizontal(|ui| {
                 match &self.error {
                     Some(error) => ui.colored_label(Color32::from_rgb(255, 99, 99), error),
-                    None if dirty => ui.colored_label(ACCENT, "Unsaved changes"),
+                    None if dirty => ui.colored_label(theme::accent_text(), "Unsaved changes"),
                     None => ui.colored_label(MUTED, "All changes saved"),
                 };
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -377,11 +435,13 @@ impl eframe::App for Settings {
                     ui.label(RichText::new("FastShot").size(18.0).strong());
                 });
                 ui.add_space(16.0);
-                for (page, name) in [
+                let pages = [
                     (Page::Saving, "Saving"),
                     (Page::Capture, "Capture"),
+                    (Page::Editor, "Editor"),
                     (Page::Shortcuts, "Shortcuts"),
-                ] {
+                ];
+                for (page, name) in pages {
                     if nav_item(ui, self.page == page, name) {
                         self.page = page;
                     }
@@ -398,6 +458,7 @@ impl eframe::App for Settings {
                 .show(ui, |ui| match self.page {
                     Page::Saving => self.saving_page(ui, frame),
                     Page::Capture => self.capture_page(ui),
+                    Page::Editor => self.editor_page(ui),
                     Page::Shortcuts => self.shortcuts_page(ui),
                 });
         });
@@ -413,6 +474,7 @@ pub fn run(config: Config) -> anyhow::Result<()> {
             .with_min_inner_size([700.0, 460.0]),
         ..Default::default()
     };
+    let accent = theme::parse(&config.accent_color);
     let app = Settings {
         saved: config.clone(),
         config,
@@ -424,7 +486,7 @@ pub fn run(config: Config) -> anyhow::Result<()> {
         "FastShot",
         options,
         Box::new(|cc| {
-            theme::apply(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx, accent);
             Ok(Box::new(app))
         }),
     )

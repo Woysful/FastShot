@@ -54,6 +54,13 @@ pub struct Config {
     pub window_decorations: bool,
     pub window_shadow: bool,
     pub notify: bool,
+    /// `#rrggbb`
+    pub accent_color: String,
+    pub magnifier: bool,
+    /// Magnification relative to what is on screen.
+    pub magnifier_zoom: f32,
+    /// Diameter in logical pixels.
+    pub magnifier_size: f32,
 }
 
 impl Default for Config {
@@ -68,6 +75,10 @@ impl Default for Config {
             window_decorations: true,
             window_shadow: false,
             notify: true,
+            accent_color: crate::theme::DEFAULT_ACCENT.into(),
+            magnifier: false,
+            magnifier_zoom: 4.0,
+            magnifier_size: 180.0,
         }
     }
 }

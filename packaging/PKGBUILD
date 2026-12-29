@@ -1,6 +1,6 @@
 # Builds the package from this checkout; run ../build.sh rather than makepkg directly.
 pkgname=fastshot
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Fast screenshot and annotation tool for KDE Plasma (Wayland)"
 arch=('x86_64' 'aarch64')

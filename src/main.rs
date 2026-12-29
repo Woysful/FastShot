@@ -23,8 +23,11 @@ use image::RgbaImage;
 
 use crate::capture::{KWin, Options, Target, WindowInfo};
 use crate::config::Config;
-use crate::editor::Outcome;
+use crate::editor::{CaptureMode, Loupe, Outcome, Session};
 use crate::template::Vars;
+
+/// Time for KWin to finish animating our closed window away before recapturing.
+const SETTLE_MS: u64 = 300;
 
 /// Must match the installed `.desktop` file name.
 pub const APP_ID: &str = "io.github.woysful.fastshot";
@@ -43,6 +46,9 @@ struct Cli {
     /// Delay before the capture, in seconds.
     #[arg(long, global = true, default_value_t = 0)]
     delay: u64,
+    /// Extra wait in milliseconds, used when the editor switches capture mode.
+    #[arg(long, global = true, default_value_t = 0, hide = true)]
+    settle: u64,
 }
 
 #[derive(Subcommand, Clone, PartialEq)]
@@ -84,15 +90,18 @@ fn run(cli: Cli) -> Result<()> {
     // A second hotkey press must not stack another overlay on the first one.
     let Some(lock) = lock()? else { return Ok(()) };
 
-    let config = Config::load().unwrap_or_else(|e| {
+    let loaded = Config::load();
+    let config_is_valid = loaded.is_ok();
+    let config = loaded.unwrap_or_else(|e| {
         notify::show("FastShot: using default settings", &format!("{e:#}"), None);
         Config::default()
     });
-    std::thread::sleep(Duration::from_secs(cli.delay));
+    theme::set_accent(theme::parse(&config.accent_color));
+    std::thread::sleep(Duration::from_secs(cli.delay) + Duration::from_millis(cli.settle));
     // FASTSHOT_TIMING=1 prints how long the capture and the editor took.
     let timing = std::env::var_os("FASTSHOT_TIMING").map(|_| Instant::now());
 
-    let (image, window, label, select_all) = match &mode {
+    let (image, window, capture_mode) = match &mode {
         Mode::Edit { file } => {
             let image = image::open(file)
                 .with_context(|| format!("cannot open {}", file.display()))?
@@ -104,8 +113,7 @@ fn run(cli: Cli) -> Result<()> {
                     title,
                     app: "fastshot".into(),
                 },
-                "edit",
-                true,
+                CaptureMode::File,
             )
         }
         _ => capture_screen(&mode, &config)?,
@@ -114,8 +122,13 @@ fn run(cli: Cli) -> Result<()> {
         eprintln!("fastshot: frame captured after {} ms", start.elapsed().as_millis());
     }
 
+    let loupe = Loupe {
+        enabled: config.magnifier,
+        zoom: config.magnifier_zoom,
+        size: config.magnifier_size,
+    };
     let direct = (cli.copy || cli.save) && mode != Mode::Area;
-    let outcomes = if direct {
+    let (outcomes, final_mode, final_loupe) = if direct {
         let mut list = Vec::new();
         if cli.save {
             list.push(Outcome::Save(image.clone()));
@@ -123,26 +136,78 @@ fn run(cli: Cli) -> Result<()> {
         if cli.copy {
             list.push(Outcome::Copy(image));
         }
-        list
+        (list, capture_mode, loupe)
     } else {
-        edit(image, select_all, timing)?.into_iter().collect()
+        let session = edit(image, config.accent_color.clone(), capture_mode, loupe, timing)?;
+        (session.outcome.into_iter().collect(), session.mode, session.loupe)
     };
 
     // Saving may take a moment; the next capture must not have to wait for it.
     drop(lock);
+    // A broken config file must not be overwritten with defaults.
+    if config_is_valid
+        && final_loupe != loupe
+        && let Err(e) = remember(final_loupe)
+    {
+        eprintln!("fastshot: magnifier settings not saved: {e:#}");
+    }
     for outcome in outcomes {
-        finish(outcome, &config, &window, label)?;
+        finish(outcome, &config, &window, label(final_mode))?;
     }
     Ok(())
 }
 
-fn capture_screen(mode: &Mode, config: &Config) -> Result<(RgbaImage, WindowInfo, &'static str, bool)> {
-    let (target, label) = match mode {
-        Mode::Screen => (Target::Screen, "screen"),
-        Mode::All => (Target::Workspace, "all"),
-        Mode::Window => (Target::ActiveWindow, "window"),
-        Mode::Pick => (Target::PickWindow, "window"),
-        _ => (Target::Screen, "area"),
+/// Value of `<mode>` in file names.
+fn label(mode: CaptureMode) -> &'static str {
+    match mode {
+        CaptureMode::Region => "area",
+        CaptureMode::Screen => "screen",
+        CaptureMode::AllScreens => "all",
+        CaptureMode::Window | CaptureMode::PickWindow => "window",
+        CaptureMode::File => "edit",
+    }
+}
+
+/// Command line argument that starts a capture in `mode`.
+fn argument(mode: CaptureMode) -> &'static str {
+    match mode {
+        CaptureMode::Screen => "screen",
+        CaptureMode::AllScreens => "all",
+        CaptureMode::Window => "window",
+        CaptureMode::PickWindow => "pick",
+        CaptureMode::Region | CaptureMode::File => "area",
+    }
+}
+
+/// Stores the magnifier state, re-reading the file to keep other changes.
+fn remember(loupe: Loupe) -> Result<()> {
+    let mut config = Config::load()?;
+    config.magnifier = loupe.enabled;
+    config.magnifier_zoom = loupe.zoom;
+    config.magnifier_size = loupe.size;
+    config.save()
+}
+
+/// Starts another FastShot process that outlives this one.
+fn spawn_self(args: &[&str]) -> Result<()> {
+    Command::new(std::env::current_exe()?)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .context("could not start FastShot again")?;
+    Ok(())
+}
+
+fn capture_screen(mode: &Mode, config: &Config) -> Result<(RgbaImage, WindowInfo, CaptureMode)> {
+    let (target, capture_mode) = match mode {
+        Mode::Screen => (Target::Screen, CaptureMode::Screen),
+        Mode::All => (Target::Workspace, CaptureMode::AllScreens),
+        Mode::Window => (Target::ActiveWindow, CaptureMode::Window),
+        Mode::Pick => (Target::PickWindow, CaptureMode::PickWindow),
+        _ => (Target::Screen, CaptureMode::Region),
     };
     let kwin = KWin::connect()?;
     let options = Options {
@@ -160,12 +225,16 @@ fn capture_screen(mode: &Mode, config: &Config) -> Result<(RgbaImage, WindowInfo
     } else {
         WindowInfo::default()
     };
-    Ok((shot.image, window, label, *mode != Mode::Area))
+    Ok((shot.image, window, capture_mode))
 }
 
-fn edit(image: RgbaImage, select_all: bool, timing: Option<Instant>) -> Result<Option<Outcome>> {
-    let outcome = Arc::new(Mutex::new(None));
-    let result = outcome.clone();
+fn edit(image: RgbaImage, accent: String, mode: CaptureMode, loupe: Loupe, timing: Option<Instant>) -> Result<Session> {
+    let session = Arc::new(Mutex::new(Session {
+        outcome: None,
+        mode,
+        loupe,
+    }));
+    let shared = session.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
@@ -178,25 +247,24 @@ fn edit(image: RgbaImage, select_all: bool, timing: Option<Instant>) -> Result<O
         "FastShot",
         options,
         Box::new(move |cc| {
-            theme::apply(&cc.egui_ctx);
-            Ok(Box::new(editor::Editor::new(image, select_all, result, timing)))
+            theme::apply(&cc.egui_ctx, theme::parse(&accent));
+            Ok(Box::new(editor::Editor::new(image, shared, timing)))
         }),
     )
     .map_err(|e| anyhow!("could not open the window: {e}"))?;
-    Ok(outcome.lock().unwrap_or_else(|e| e.into_inner()).take())
+    let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(Session {
+        outcome: session.outcome.take(),
+        mode: session.mode,
+        loupe: session.loupe,
+    })
 }
 
 fn finish(outcome: Outcome, config: &Config, window: &WindowInfo, mode: &'static str) -> Result<()> {
     match outcome {
-        Outcome::Settings => {
-            Command::new(std::env::current_exe()?)
-                .arg("config")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()
-                .context("could not open the settings window")?;
+        Outcome::Settings => spawn_self(&["config"])?,
+        Outcome::Recapture(target) => {
+            spawn_self(&[argument(target), "--settle", &SETTLE_MS.to_string()])?;
         }
         Outcome::Copy(image) => {
             clipboard::copy_png(&output::clipboard_png(&image)?)?;
