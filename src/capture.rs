@@ -157,6 +157,8 @@ fn explain(method: &str, err: zbus::Error) -> anyhow::Error {
             "KWin refused the screen capture. Install the package (./build.sh -i) and run /usr/bin/fastshot: \
              the permission comes from its .desktop file."
         )
+    } else if text.contains("ServiceUnknown") || text.contains("NameHasNoOwner") {
+        anyhow!("FastShot needs KDE Plasma: KWin's screenshot service is not available in this session")
     } else if text.contains("Cancelled") {
         anyhow!("capture cancelled")
     } else if text.contains("InvalidWindow") {

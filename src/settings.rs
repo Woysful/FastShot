@@ -52,6 +52,8 @@ struct Settings {
     saved: Config,
     page: Page,
     error: Option<String>,
+    /// Why the config file could not be read; defaults are shown instead.
+    broken: Option<String>,
     /// Set while the folder dialog is open.
     folder: Option<mpsc::Receiver<Option<PathBuf>>>,
 }
@@ -171,8 +173,15 @@ impl Settings {
     }
 
     fn save(&mut self) {
-        match self.config.save() {
+        // Never replace a file we could not read without keeping a copy.
+        let backup = if self.broken.is_some() {
+            Config::backup()
+        } else {
+            Ok(())
+        };
+        match backup.and_then(|()| self.config.save()) {
             Ok(()) => {
+                self.broken = None;
                 self.saved = self.config.clone();
                 self.error = None;
             }
@@ -423,11 +432,12 @@ impl eframe::App for Settings {
             ui.horizontal(|ui| {
                 match &self.error {
                     Some(error) => ui.colored_label(Color32::from_rgb(255, 99, 99), error),
+                    None if self.broken.is_some() => ui.colored_label(theme::accent_text(), "Not saved yet"),
                     None if dirty => ui.colored_label(theme::accent_text(), "Unsaved changes"),
                     None => ui.colored_label(MUTED, "All changes saved"),
                 };
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_button(ui, dirty, "Save") {
+                    if primary_button(ui, dirty || self.broken.is_some(), "Save") {
                         self.save();
                     }
                     if ui.button("Restore defaults").clicked() {
@@ -466,19 +476,29 @@ impl eframe::App for Settings {
 
         let body = Frame::new().fill(theme::BACKGROUND).inner_margin(Margin::same(20));
         egui::CentralPanel::default().frame(body).show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink(false)
-                .show(ui, |ui| match self.page {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                if let Some(problem) = &self.broken {
+                    card(ui, "Your config file has an error", |ui| {
+                        hint(
+                            ui,
+                            "Default values are shown. Saving replaces the file and keeps a copy as \
+                                 config.toml.bak.",
+                        );
+                        ui.label(RichText::new(problem).monospace().size(12.0));
+                    });
+                }
+                match self.page {
                     Page::Saving => self.saving_page(ui, frame),
                     Page::Capture => self.capture_page(ui),
                     Page::Editor => self.editor_page(ui),
                     Page::Shortcuts => self.shortcuts_page(ui),
-                });
+                }
+            });
         });
     }
 }
 
-pub fn run(config: Config) -> anyhow::Result<()> {
+pub fn run(config: Config, broken: Option<String>) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(crate::APP_ID)
@@ -493,6 +513,7 @@ pub fn run(config: Config) -> anyhow::Result<()> {
         config,
         page: Page::Saving,
         error: None,
+        broken,
         folder: None,
     };
     eframe::run_native(

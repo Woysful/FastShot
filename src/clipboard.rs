@@ -13,6 +13,9 @@ pub const SERVE_ARG: &str = "serve-clipboard";
 
 /// Returns only after the compositor has accepted the new clipboard content.
 pub fn copy_png(png: &[u8]) -> Result<()> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        bail!("copying to the clipboard needs a Wayland session");
+    }
     let mut child = Command::new(std::env::current_exe()?)
         .arg(SERVE_ARG)
         .stdin(Stdio::piped())

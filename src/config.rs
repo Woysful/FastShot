@@ -110,6 +110,14 @@ impl Config {
         }
     }
 
+    /// Keeps a copy of the current file before it gets replaced.
+    pub fn backup() -> Result<()> {
+        let path = Self::path()?;
+        let copy = path.with_extension("toml.bak");
+        fs::copy(&path, &copy).with_context(|| format!("cannot back up to {}", copy.display()))?;
+        Ok(())
+    }
+
     pub fn save(&self) -> Result<()> {
         let path = Self::path()?;
         fs::create_dir_all(path.parent().context("bad config path")?)?;

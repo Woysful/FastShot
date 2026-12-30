@@ -91,7 +91,12 @@ fn run(cli: Cli) -> Result<()> {
     match mode {
         Mode::ServeClipboard => return clipboard::serve(),
         Mode::NotifySaved { file } => return notify::saved(&file),
-        Mode::Config => return settings::run(Config::load().unwrap_or_default()),
+        Mode::Config => {
+            return match Config::load() {
+                Ok(config) => settings::run(config, None),
+                Err(e) => settings::run(Config::default(), Some(format!("{e:#}"))),
+            };
+        }
         _ => {}
     }
     // A second hotkey press must not stack another overlay on the first one.
@@ -306,28 +311,21 @@ fn finish(outcome: Outcome, config: &Config, window: &WindowInfo, mode: &'static
             spawn_self(&[argument(target), "--settle", &SETTLE_MS.to_string()])?;
         }
         Outcome::Copy(image) => {
-            clipboard::copy_png(&output::clipboard_png(&image)?)?;
+            if let Err(e) = copy(&image) {
+                // The editor is already closed: do not lose the annotated image.
+                let path = save(&image, config, window, mode).map_err(|_| anyhow!("not copied: {e:#}"))?;
+                return Err(anyhow!("not copied, but saved to {}: {e:#}", path.display()));
+            }
             if config.notify {
                 notify::show("Copied", &format!("{} × {}", image.width(), image.height()), None);
             }
         }
         Outcome::Save(image) => {
-            let vars = Vars {
-                time: chrono::Local::now(),
-                title: window.title.clone(),
-                app: window.app.clone(),
-                mode,
-                width: image.width(),
-                height: image.height(),
-                counter: output::next_counter(),
-            };
-            let path = match output::save(&image, config, &vars) {
+            let path = match save(&image, config, window, mode) {
                 Ok(path) => path,
                 Err(e) => {
                     // The editor is already closed: do not lose the annotated image.
-                    output::clipboard_png(&image)
-                        .and_then(|png| clipboard::copy_png(&png))
-                        .map_err(|_| anyhow!("not saved: {e:#}"))?;
+                    copy(&image).map_err(|_| anyhow!("not saved: {e:#}"))?;
                     return Err(anyhow!("not saved, but copied to the clipboard: {e:#}"));
                 }
             };
@@ -342,6 +340,23 @@ fn finish(outcome: Outcome, config: &Config, window: &WindowInfo, mode: &'static
         }
     }
     Ok(())
+}
+
+fn copy(image: &RgbaImage) -> Result<()> {
+    clipboard::copy_png(&output::clipboard_png(image)?)
+}
+
+fn save(image: &RgbaImage, config: &Config, window: &WindowInfo, mode: &'static str) -> Result<PathBuf> {
+    let vars = Vars {
+        time: chrono::Local::now(),
+        title: window.title.clone(),
+        app: window.app.clone(),
+        mode,
+        width: image.width(),
+        height: image.height(),
+        counter: output::next_counter(),
+    };
+    output::save(image, config, &vars)
 }
 
 /// `None` when another capture is already in progress.
